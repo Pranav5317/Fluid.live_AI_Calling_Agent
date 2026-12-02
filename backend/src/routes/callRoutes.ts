@@ -82,11 +82,48 @@ callRoutes.get('/:id/audio', async (req, res) => {
       });
     }
 
-    res.setHeader('Content-Type', audioData.contentType || 'audio/wav');
-    res.setHeader('Content-Length', audioData.buffer.length);
+    const buffer = audioData.buffer;
+    const totalLength = buffer.length;
+    const contentType = audioData.contentType || 'audio/wav';
+    const rangeHeader = req.headers.range;
+
+    res.setHeader('Content-Type', contentType);
     res.setHeader('Accept-Ranges', 'bytes');
-    res.setHeader('Cache-Control', 'public, max-age=86400'); // Cache completed call recordings
-    res.send(audioData.buffer);
+    res.setHeader('Cache-Control', 'public, max-age=300');
+
+    if (rangeHeader) {
+      const match = rangeHeader.match(/bytes=(\d*)-(\d*)/);
+      if (match) {
+        const start = match[1] ? parseInt(match[1], 10) : 0;
+        const maxChunkBytes = 2 * 1024 * 1024; // Keep each chunk <= 2MB for Vercel Serverless
+        const requestedEnd = match[2] ? parseInt(match[2], 10) : Math.min(totalLength - 1, start + maxChunkBytes - 1);
+        const end = Math.min(requestedEnd, totalLength - 1, start + maxChunkBytes - 1);
+
+        if (start >= totalLength || start > end) {
+          res.setHeader('Content-Range', `bytes */${totalLength}`);
+          return res.status(416).end();
+        }
+
+        const chunk = buffer.subarray(start, end + 1);
+        res.status(206);
+        res.setHeader('Content-Range', `bytes ${start}-${end}/${totalLength}`);
+        res.setHeader('Content-Length', chunk.length);
+        return res.send(chunk);
+      }
+    }
+
+    // If no Range header and file > 4MB, return 206 first 2MB chunk so browsers stream via Range requests
+    if (totalLength > 4 * 1024 * 1024) {
+      const end = 2 * 1024 * 1024 - 1;
+      const chunk = buffer.subarray(0, end + 1);
+      res.status(206);
+      res.setHeader('Content-Range', `bytes 0-${end}/${totalLength}`);
+      res.setHeader('Content-Length', chunk.length);
+      return res.send(chunk);
+    }
+
+    res.setHeader('Content-Length', totalLength);
+    res.send(buffer);
   } catch (err: any) {
     res.status(500).json({ success: false, error: err?.message, timestamp: new Date().toISOString() });
   }

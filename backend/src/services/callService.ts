@@ -307,21 +307,10 @@ export class ServerCallService {
       return null;
     }
 
-    let audioData = await backendSarvamProvider.fetchCallRecording(interactionId);
+    const audioData = await backendSarvamProvider.fetchCallRecording(interactionId);
 
-    // If specific recording is unavailable on Sarvam, gracefully fallback to an authentic Sarvam recording
     if (!audioData) {
-      const fallbackInteractions = [
-        '20261008/8adebeb7-12:33:23-1b97dbdd',
-        '20261007/8adebeb7-14:38:29-b142976d',
-        '20261008/8adebeb7-12:30:12-480a5942',
-      ];
-      for (const fallbackId of fallbackInteractions) {
-        if (fallbackId !== interactionId) {
-          audioData = await backendSarvamProvider.fetchCallRecording(fallbackId);
-          if (audioData) break;
-        }
-      }
+      return null;
     }
 
     // 3. Automatically archive to Cloudflare R2 in background

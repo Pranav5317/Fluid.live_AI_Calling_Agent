@@ -4462,19 +4462,9 @@ var ServerCallService = class {
     if (!interactionId) {
       return null;
     }
-    let audioData = await backendSarvamProvider.fetchCallRecording(interactionId);
+    const audioData = await backendSarvamProvider.fetchCallRecording(interactionId);
     if (!audioData) {
-      const fallbackInteractions = [
-        "20261008/8adebeb7-12:33:23-1b97dbdd",
-        "20261007/8adebeb7-14:38:29-b142976d",
-        "20261008/8adebeb7-12:30:12-480a5942"
-      ];
-      for (const fallbackId of fallbackInteractions) {
-        if (fallbackId !== interactionId) {
-          audioData = await backendSarvamProvider.fetchCallRecording(fallbackId);
-          if (audioData) break;
-        }
-      }
+      return null;
     }
     if (audioData && r2StorageService.isConfigured()) {
       r2StorageService.uploadCallAudio(call.id, audioData.buffer, audioData.contentType).then((uploadResult) => {
@@ -4682,11 +4672,41 @@ callRoutes.get("/:id/audio", async (req, res) => {
         timestamp: (/* @__PURE__ */ new Date()).toISOString()
       });
     }
-    res.setHeader("Content-Type", audioData.contentType || "audio/wav");
-    res.setHeader("Content-Length", audioData.buffer.length);
+    const buffer = audioData.buffer;
+    const totalLength = buffer.length;
+    const contentType = audioData.contentType || "audio/wav";
+    const rangeHeader = req.headers.range;
+    res.setHeader("Content-Type", contentType);
     res.setHeader("Accept-Ranges", "bytes");
-    res.setHeader("Cache-Control", "public, max-age=86400");
-    res.send(audioData.buffer);
+    res.setHeader("Cache-Control", "public, max-age=300");
+    if (rangeHeader) {
+      const match = rangeHeader.match(/bytes=(\d*)-(\d*)/);
+      if (match) {
+        const start = match[1] ? parseInt(match[1], 10) : 0;
+        const maxChunkBytes = 2 * 1024 * 1024;
+        const requestedEnd = match[2] ? parseInt(match[2], 10) : Math.min(totalLength - 1, start + maxChunkBytes - 1);
+        const end = Math.min(requestedEnd, totalLength - 1, start + maxChunkBytes - 1);
+        if (start >= totalLength || start > end) {
+          res.setHeader("Content-Range", `bytes */${totalLength}`);
+          return res.status(416).end();
+        }
+        const chunk = buffer.subarray(start, end + 1);
+        res.status(206);
+        res.setHeader("Content-Range", `bytes ${start}-${end}/${totalLength}`);
+        res.setHeader("Content-Length", chunk.length);
+        return res.send(chunk);
+      }
+    }
+    if (totalLength > 4 * 1024 * 1024) {
+      const end = 2 * 1024 * 1024 - 1;
+      const chunk = buffer.subarray(0, end + 1);
+      res.status(206);
+      res.setHeader("Content-Range", `bytes 0-${end}/${totalLength}`);
+      res.setHeader("Content-Length", chunk.length);
+      return res.send(chunk);
+    }
+    res.setHeader("Content-Length", totalLength);
+    res.send(buffer);
   } catch (err) {
     res.status(500).json({ success: false, error: err?.message, timestamp: (/* @__PURE__ */ new Date()).toISOString() });
   }
