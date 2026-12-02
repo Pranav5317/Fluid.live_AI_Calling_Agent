@@ -354,27 +354,57 @@ export class ServerCallService {
     try {
       const interactions = await backendSarvamProvider.fetchInteractions({ limit: 30 });
       if (interactions && Array.isArray(interactions.items) && interactions.items.length > 0) {
-        const firstAgent = await prisma.agent.findFirst();
-        const firstLead = await prisma.lead.findFirst();
-        const firstPhone = await prisma.phoneNumber.findFirst();
+        const [firstAgent, allLeads, firstPhone] = await Promise.all([
+          prisma.agent.findFirst(),
+          prisma.lead.findMany(),
+          prisma.phoneNumber.findFirst(),
+        ]);
+
+        const normalizeDigits = (p?: string | null) => (p || '').replace(/\D/g, '').slice(-10);
 
         for (const item of interactions.items) {
           const interactionId = item.interaction_id;
           const jobId = item.job_id;
+          const attemptId = item.attempt_id;
+          const rawVars = item.agent_variables || {};
+          const callDate = item.start_datetime ? new Date(item.start_datetime) : new Date();
+
+          // Resolve the true lead from phone number or extracted user_name
+          const itemDigits = normalizeDigits(item.user_phone_number || item.to_phone_number || item.phone_number);
+          const varName = (rawVars.user_name || '').trim().toLowerCase();
+          const matchedLead =
+            (itemDigits ? allLeads.find(l => normalizeDigits(l.phone) === itemDigits) : undefined) ||
+            (varName ? allLeads.find(l => l.name.trim().toLowerCase() === varName) : undefined) ||
+            allLeads[0];
 
           const existing = await prisma.call.findFirst({
             where: {
               OR: [
                 { externalCallId: interactionId },
                 ...(jobId ? [{ externalCallId: jobId }] : []),
+                ...(attemptId ? [{ externalCallId: attemptId }] : []),
               ],
             },
           });
 
+          // If no exact externalCallId match, check for a recently initiated pending call for the same lead (±5 mins)
+          const pendingMatch = !existing && matchedLead
+            ? await prisma.call.findFirst({
+                where: {
+                  leadId: matchedLead.id,
+                  status: 'initiated',
+                  durationSeconds: 0,
+                  startedAt: {
+                    gte: new Date(callDate.getTime() - 5 * 60 * 1000),
+                    lte: new Date(callDate.getTime() + 5 * 60 * 1000),
+                  },
+                },
+                orderBy: { startedAt: 'desc' },
+              })
+            : null;
+
           if (!existing) {
-            const rawVars = item.agent_variables || {};
             const durationSecs = Math.round(item.duration_in_seconds || 0);
-            const callDate = item.start_datetime ? new Date(item.start_datetime) : new Date();
 
             let outcome = 'successful_contact';
             if (item.goal_overall_status === 'failed' || durationSecs < 5) {
@@ -385,29 +415,44 @@ export class ServerCallService {
               outcome = 'not_interested';
             }
 
-            const newCall = await prisma.call.create({
-              data: {
-                id: `call_${Date.now()}_${Math.floor(Math.random() * 1000)}`,
-                externalCallId: interactionId,
-                agentId: firstAgent?.id || 'ag_default',
-                agentVersionId: firstAgent?.currentVersionId || 'agv_default',
-                leadId: firstLead?.id || 'lead_default',
-                phoneNumberId: firstPhone?.id || 'pn_default',
-                status: 'completed',
-                outcome,
-                durationSeconds: durationSecs,
-                startedAt: callDate,
-                endedAt: item.end_datetime ? new Date(item.end_datetime) : new Date(callDate.getTime() + durationSecs * 1000),
-                transcript: [],
-                extractedVariables: {
-                  ...rawVars,
-                  _sarvam_interaction_id: interactionId,
-                },
-              },
-            });
+            const targetCall = pendingMatch
+              ? await prisma.call.update({
+                  where: { id: pendingMatch.id },
+                  data: {
+                    externalCallId: interactionId,
+                    status: 'completed',
+                    outcome,
+                    durationSeconds: durationSecs,
+                    endedAt: item.end_datetime ? new Date(item.end_datetime) : new Date(callDate.getTime() + durationSecs * 1000),
+                    extractedVariables: {
+                      ...rawVars,
+                      _sarvam_interaction_id: interactionId,
+                    },
+                  },
+                })
+              : await prisma.call.create({
+                  data: {
+                    id: `call_${Date.now()}_${Math.floor(Math.random() * 1000)}`,
+                    externalCallId: interactionId,
+                    agentId: firstAgent?.id || 'ag_default',
+                    agentVersionId: firstAgent?.currentVersionId || 'agv_default',
+                    leadId: matchedLead?.id || 'lead_default',
+                    phoneNumberId: firstPhone?.id || 'pn_default',
+                    status: 'completed',
+                    outcome,
+                    durationSeconds: durationSecs,
+                    startedAt: callDate,
+                    endedAt: item.end_datetime ? new Date(item.end_datetime) : new Date(callDate.getTime() + durationSecs * 1000),
+                    transcript: [],
+                    extractedVariables: {
+                      ...rawVars,
+                      _sarvam_interaction_id: interactionId,
+                    },
+                  },
+                });
 
             try {
-              await this.fetchTranscriptForCall(newCall.id);
+              await this.fetchTranscriptForCall(targetCall.id);
               syncedCount++;
             } catch (err: any) {
               console.warn('[CallService] Error fetching transcript for newly imported call:', err?.message);

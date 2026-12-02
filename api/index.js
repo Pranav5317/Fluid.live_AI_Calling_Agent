@@ -3000,6 +3000,21 @@ var CallSchedulerService = class {
       }
       const now = /* @__PURE__ */ new Date();
       const twentyFourHoursAgo = new Date(Date.now() - 24 * 36e5);
+      if (!isDryRun) {
+        const activated = await prisma_default.campaign.updateMany({
+          where: {
+            status: "scheduled",
+            scheduledAt: { lte: now }
+          },
+          data: {
+            status: "running",
+            startedAt: now
+          }
+        });
+        if (activated.count > 0) {
+          console.log(`[Dynamic Scheduler] Auto-started ${activated.count} scheduled campaign(s).`);
+        }
+      }
       const dueLeads = await prisma_default.campaignLead.findMany({
         where: {
           campaign: { status: "running" },
@@ -3009,7 +3024,7 @@ var CallSchedulerService = class {
           OR: [
             { nextAttemptAt: { lte: now } },
             { nextAttemptAt: null, status: "queued" },
-            { nextAttemptAt: null, status: "untouched", attemptCount: 0 },
+            { nextAttemptAt: null, status: "untouched" },
             { status: "retry_scheduled", nextAttemptAt: { lte: now } },
             { status: "callback", nextAttemptAt: { lte: now } }
           ]
@@ -3277,7 +3292,7 @@ var CallSchedulerService = class {
           OR: [
             { nextAttemptAt: { lte: now } },
             { nextAttemptAt: null, status: "queued" },
-            { nextAttemptAt: null, status: "untouched", attemptCount: 0 }
+            { nextAttemptAt: null, status: "untouched" }
           ]
         }
       }),
@@ -4484,24 +4499,44 @@ var ServerCallService = class {
     try {
       const interactions = await backendSarvamProvider.fetchInteractions({ limit: 30 });
       if (interactions && Array.isArray(interactions.items) && interactions.items.length > 0) {
-        const firstAgent = await prisma_default.agent.findFirst();
-        const firstLead = await prisma_default.lead.findFirst();
-        const firstPhone = await prisma_default.phoneNumber.findFirst();
+        const [firstAgent, allLeads, firstPhone] = await Promise.all([
+          prisma_default.agent.findFirst(),
+          prisma_default.lead.findMany(),
+          prisma_default.phoneNumber.findFirst()
+        ]);
+        const normalizeDigits = (p) => (p || "").replace(/\D/g, "").slice(-10);
         for (const item of interactions.items) {
           const interactionId = item.interaction_id;
           const jobId = item.job_id;
+          const attemptId = item.attempt_id;
+          const rawVars = item.agent_variables || {};
+          const callDate = item.start_datetime ? new Date(item.start_datetime) : /* @__PURE__ */ new Date();
+          const itemDigits = normalizeDigits(item.user_phone_number || item.to_phone_number || item.phone_number);
+          const varName = (rawVars.user_name || "").trim().toLowerCase();
+          const matchedLead = (itemDigits ? allLeads.find((l) => normalizeDigits(l.phone) === itemDigits) : void 0) || (varName ? allLeads.find((l) => l.name.trim().toLowerCase() === varName) : void 0) || allLeads[0];
           const existing = await prisma_default.call.findFirst({
             where: {
               OR: [
                 { externalCallId: interactionId },
-                ...jobId ? [{ externalCallId: jobId }] : []
+                ...jobId ? [{ externalCallId: jobId }] : [],
+                ...attemptId ? [{ externalCallId: attemptId }] : []
               ]
             }
           });
+          const pendingMatch = !existing && matchedLead ? await prisma_default.call.findFirst({
+            where: {
+              leadId: matchedLead.id,
+              status: "initiated",
+              durationSeconds: 0,
+              startedAt: {
+                gte: new Date(callDate.getTime() - 5 * 60 * 1e3),
+                lte: new Date(callDate.getTime() + 5 * 60 * 1e3)
+              }
+            },
+            orderBy: { startedAt: "desc" }
+          }) : null;
           if (!existing) {
-            const rawVars = item.agent_variables || {};
             const durationSecs = Math.round(item.duration_in_seconds || 0);
-            const callDate = item.start_datetime ? new Date(item.start_datetime) : /* @__PURE__ */ new Date();
             let outcome = "successful_contact";
             if (item.goal_overall_status === "failed" || durationSecs < 5) {
               outcome = "unreachable";
@@ -4510,13 +4545,26 @@ var ServerCallService = class {
             } else if (rawVars.interest_level === "not_interested") {
               outcome = "not_interested";
             }
-            const newCall = await prisma_default.call.create({
+            const targetCall = pendingMatch ? await prisma_default.call.update({
+              where: { id: pendingMatch.id },
+              data: {
+                externalCallId: interactionId,
+                status: "completed",
+                outcome,
+                durationSeconds: durationSecs,
+                endedAt: item.end_datetime ? new Date(item.end_datetime) : new Date(callDate.getTime() + durationSecs * 1e3),
+                extractedVariables: {
+                  ...rawVars,
+                  _sarvam_interaction_id: interactionId
+                }
+              }
+            }) : await prisma_default.call.create({
               data: {
                 id: `call_${Date.now()}_${Math.floor(Math.random() * 1e3)}`,
                 externalCallId: interactionId,
                 agentId: firstAgent?.id || "ag_default",
                 agentVersionId: firstAgent?.currentVersionId || "agv_default",
-                leadId: firstLead?.id || "lead_default",
+                leadId: matchedLead?.id || "lead_default",
                 phoneNumberId: firstPhone?.id || "pn_default",
                 status: "completed",
                 outcome,
@@ -4531,7 +4579,7 @@ var ServerCallService = class {
               }
             });
             try {
-              await this.fetchTranscriptForCall(newCall.id);
+              await this.fetchTranscriptForCall(targetCall.id);
               syncedCount++;
             } catch (err) {
               console.warn("[CallService] Error fetching transcript for newly imported call:", err?.message);
