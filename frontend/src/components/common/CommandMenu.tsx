@@ -112,7 +112,7 @@ export const CommandMenu: React.FC<CommandMenuProps> = ({
 
   const handleDownloadSample = () => {
     const sampleCsv = `name,phone,email,applied_role,portal_experience,portal_notice_period,portal_work_mode,portal_expected_ctc
-Pranav L,+919922935920,pranav@fluid.live,Full Stack Engineer,2 Years,30 Days,Pune Hybrid,8 LPA
+Pranav Apsingekar,+919922935920,pranav@fluid.live,Full Stack Engineer,2 Years,30 Days,Pune Hybrid,8 LPA
 Ananya Verma,+919820011223,ananya@example.in,Product Designer,3.5 Years,Immediate,Pune Hybrid,12 LPA
 Rohan Kulkarni,+919876543210,rohan@example.in,Backend Engineer,4 Years,60 Days,Pune Hybrid,14 LPA
 Pooja Reddy,+919845012345,pooja@example.in,QA Automation Lead,5 Years,15 Days,Pune Hybrid,16 LPA`;

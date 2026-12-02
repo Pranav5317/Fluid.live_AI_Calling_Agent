@@ -36,7 +36,7 @@ export const AgentTestCallModal: React.FC<AgentTestCallModalProps> = ({
   onCallInitiated,
 }) => {
   const [phoneNumber, setPhoneNumber] = useState('+919922935920');
-  const [leadName, setLeadName] = useState('Pranav L');
+  const [leadName, setLeadName] = useState('Pranav Apsingekar');
   const [appliedRole, setAppliedRole] = useState('Senior Software Engineer');
   const [portalExperience, setPortalExperience] = useState('3.5 Years');
   const [portalNoticePeriod, setPortalNoticePeriod] = useState('Immediate');
@@ -174,7 +174,7 @@ export const AgentTestCallModal: React.FC<AgentTestCallModalProps> = ({
               type="button"
               onClick={() =>
                 handleSelectPreset(
-                  'Pranav L',
+                  'Pranav Apsingekar',
                   '+919922935920',
                   'Senior Software Engineer',
                   '3.5 Years',
@@ -188,7 +188,7 @@ export const AgentTestCallModal: React.FC<AgentTestCallModalProps> = ({
                   : 'bg-white border-slate-200 text-slate-600 hover:bg-slate-50'
               }`}
             >
-              Pranav L (+91 99229 35920)
+              Pranav Apsingekar (+91 99229 35920)
             </button>
           </div>
         </div>
@@ -216,7 +216,7 @@ export const AgentTestCallModal: React.FC<AgentTestCallModalProps> = ({
               <Input
                 value={leadName}
                 onChange={e => setLeadName(e.target.value)}
-                placeholder="e.g. Pranav L"
+                placeholder="e.g. Pranav Apsingekar"
                 className="text-xs"
               />
             </div>
