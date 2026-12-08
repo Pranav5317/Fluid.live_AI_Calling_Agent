@@ -5576,6 +5576,7 @@ dashboardRoutes.get("/business", async (req, res) => {
 
 // backend/src/routes/webhookRoutes.ts
 import { Router as Router9 } from "express";
+import { waitUntil } from "@vercel/functions";
 
 // backend/src/repositories/webhookRepository.ts
 var WebhookRepository = class {
@@ -6188,11 +6189,15 @@ webhookRoutes.post("/sarvam-call-end", async (req, res) => {
     dedupKey,
     timestamp: (/* @__PURE__ */ new Date()).toISOString()
   });
-  setImmediate(() => {
-    serverWebhookService.processSarvamCallEnd(payload).catch((err) => {
-      console.error("[Sarvam Call-End Webhook] Async processing failed:", err?.message || err);
-    });
+  const asyncTask = serverWebhookService.processSarvamCallEnd(payload).catch((err) => {
+    console.error("[Sarvam Call-End Webhook] Async processing failed:", err?.message || err);
   });
+  if (process.env.VERCEL) {
+    waitUntil(asyncTask);
+  } else {
+    setImmediate(() => {
+    });
+  }
 });
 webhookRoutes.post("/sarvam", async (req, res) => {
   try {

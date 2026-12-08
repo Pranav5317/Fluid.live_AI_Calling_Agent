@@ -1,4 +1,5 @@
 import { Router } from 'express';
+import { waitUntil } from '@vercel/functions';
 import { serverWebhookService } from '../services/webhookService';
 
 export const webhookRoutes = Router();
@@ -87,11 +88,17 @@ webhookRoutes.post('/sarvam-call-end', async (req, res) => {
     timestamp: new Date().toISOString(),
   });
 
-  setImmediate(() => {
-    serverWebhookService.processSarvamCallEnd(payload).catch(err => {
-      console.error('[Sarvam Call-End Webhook] Async processing failed:', err?.message || err);
-    });
+  const asyncTask = serverWebhookService.processSarvamCallEnd(payload).catch(err => {
+    console.error('[Sarvam Call-End Webhook] Async processing failed:', err?.message || err);
   });
+
+  if (process.env.VERCEL) {
+    waitUntil(asyncTask);
+  } else {
+    setImmediate(() => {
+      void asyncTask;
+    });
+  }
 });
 
 // POST /api/webhooks/sarvam (Sarvam Webhook Listener Endpoint)
