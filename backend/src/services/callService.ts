@@ -303,11 +303,24 @@ export class ServerCallService {
       }
     }
 
-    if (!interactionId) {
-      return null;
-    }
+    let audioData = interactionId
+      ? await backendSarvamProvider.fetchCallRecording(interactionId)
+      : null;
 
-    const audioData = await backendSarvamProvider.fetchCallRecording(interactionId);
+    // Fallback to direct recording_url delivered via Sarvam call-end webhook
+    const webhookRecordingUrl = (call.extractedVariables as any)?._recording_url;
+    if (!audioData && webhookRecordingUrl && typeof webhookRecordingUrl === 'string') {
+      try {
+        const recRes = await fetch(webhookRecordingUrl);
+        if (recRes.ok) {
+          const contentType = recRes.headers.get('content-type') || 'audio/wav';
+          const buffer = Buffer.from(await recRes.arrayBuffer());
+          audioData = { buffer, contentType };
+        }
+      } catch (err: any) {
+        console.warn('[CallService] Failed fetching webhook recording_url:', err?.message);
+      }
+    }
 
     if (!audioData) {
       return null;

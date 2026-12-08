@@ -4459,10 +4459,20 @@ var ServerCallService = class {
         }
       }
     }
-    if (!interactionId) {
-      return null;
+    let audioData = interactionId ? await backendSarvamProvider.fetchCallRecording(interactionId) : null;
+    const webhookRecordingUrl = call.extractedVariables?._recording_url;
+    if (!audioData && webhookRecordingUrl && typeof webhookRecordingUrl === "string") {
+      try {
+        const recRes = await fetch(webhookRecordingUrl);
+        if (recRes.ok) {
+          const contentType = recRes.headers.get("content-type") || "audio/wav";
+          const buffer = Buffer.from(await recRes.arrayBuffer());
+          audioData = { buffer, contentType };
+        }
+      } catch (err) {
+        console.warn("[CallService] Failed fetching webhook recording_url:", err?.message);
+      }
     }
-    const audioData = await backendSarvamProvider.fetchCallRecording(interactionId);
     if (!audioData) {
       return null;
     }
@@ -5899,6 +5909,200 @@ var WebhookRepository = class {
       receivedAt: updated.receivedAt.toISOString()
     };
   }
+  /**
+   * Processes Sarvam post-call end webhook payloads (both OUTBOUND and INBOUND).
+   * Idempotent via interaction_id (or attempt_id for outbound) upserts.
+   */
+  async processSarvamCallEnd(payload) {
+    const isOutbound = Boolean(payload.campaign_id);
+    const isInbound = !isOutbound && Boolean(payload.deployment_id);
+    const direction = isInbound ? "inbound" : "outbound";
+    const interactionId = payload.interaction_id || null;
+    const attemptId = payload.attempt_id || null;
+    const dedupKey = interactionId || (isOutbound ? attemptId : null) || attemptId || payload.deployment_id || null;
+    if (!dedupKey) {
+      throw new Error("Payload must include interaction_id, attempt_id, or deployment_id");
+    }
+    const receivedAt = /* @__PURE__ */ new Date();
+    const connectivityStatus = payload.connectivity_status ?? null;
+    const completionStatus = payload.completion_status ?? null;
+    const initialVars = payload.initial_agent_variables && typeof payload.initial_agent_variables === "object" ? payload.initial_agent_variables : {};
+    const finalVars = payload.final_agent_variables && typeof payload.final_agent_variables === "object" ? payload.final_agent_variables : {};
+    const outputVars = payload.output_agent_variables && typeof payload.output_agent_variables === "object" ? payload.output_agent_variables : {};
+    const mergedVars = {
+      ...initialVars,
+      ...finalVars,
+      ...outputVars
+    };
+    let status = "completed";
+    if (completionStatus === "failed" || connectivityStatus === "failed" || connectivityStatus === "busy" || connectivityStatus === "no_answer") {
+      status = "failed";
+    }
+    let outcome = "successful_contact";
+    if (connectivityStatus === "busy" || connectivityStatus === "no_answer" || connectivityStatus === "failed" || completionStatus === "failed") {
+      outcome = "unreachable";
+    } else if (mergedVars.screening_status === "callback_requested" || mergedVars.follow_up_preference === "callback") {
+      outcome = "callback_requested";
+    } else if (mergedVars.screening_status === "not_interested" || mergedVars.interest_level === "not_interested") {
+      outcome = "not_interested";
+    }
+    const durationSeconds = Math.max(0, Math.round(Number(payload.duration ?? 0) || 0));
+    const startedAt = payload.start_datetime ? new Date(payload.start_datetime) : payload.executed_at ? new Date(payload.executed_at) : new Date(receivedAt.getTime() - durationSeconds * 1e3);
+    const endedAt = payload.end_datetime ? new Date(payload.end_datetime) : receivedAt;
+    const transcript = Array.isArray(payload.interaction_transcript) ? payload.interaction_transcript.map((turn, idx) => ({
+      id: `t_${idx + 1}`,
+      speaker: turn?.role === "agent" || turn?.role === "assistant" ? "agent" : "lead",
+      text: turn?.en_text || turn?.indic_text || "",
+      ...turn?.indic_text ? { indicText: turn.indic_text } : {},
+      timestampSeconds: (idx + 1) * 4
+    })) : [];
+    const extractedVariables = {
+      ...mergedVars,
+      _direction: direction,
+      _sarvam_interaction_id: interactionId,
+      _attempt_id: attemptId,
+      _recording_url: payload.recording_url ?? null,
+      _completion_status: completionStatus,
+      _connectivity_status: connectivityStatus,
+      _next_action_status: payload.next_action_status ?? null,
+      _failure_reason: payload.failure_reason ?? null,
+      _retry_attempt: payload.retry_attempt ?? null,
+      _cohort_id: payload.cohort_id ?? null,
+      _deployment_id: payload.deployment_id ?? null,
+      _agent_phone_number: payload.agent_phone_number ?? null,
+      _user_phone_number: payload.user_phone_number ?? null,
+      _output_agent_variables: payload.output_agent_variables ?? null,
+      _metadata: payload.metadata ?? null
+    };
+    const normalizeDigits = (phone) => (phone || "").replace(/\D/g, "").slice(-10);
+    const callerDigits = normalizeDigits(payload.user_phone_number);
+    const [defaultAgent, allLeads, phoneNumbers] = await Promise.all([
+      prisma_default.agent.findFirst(),
+      prisma_default.lead.findMany(),
+      prisma_default.phoneNumber.findMany()
+    ]);
+    let matchedLead = (callerDigits ? allLeads.find((l) => normalizeDigits(l.phone) === callerDigits) : void 0) || (payload.user_identifier ? allLeads.find((l) => l.id === payload.user_identifier) : void 0) || (mergedVars.user_name ? allLeads.find((l) => l.name.trim().toLowerCase() === String(mergedVars.user_name).trim().toLowerCase()) : void 0);
+    if (!matchedLead) {
+      const leadName = String(mergedVars.user_name || "").trim() || String(payload.user_identifier || "").trim() || String(payload.user_phone_number || "").trim() || (direction === "inbound" ? "Inbound Caller" : "Outbound Contact");
+      const leadPhone = String(payload.user_phone_number || "Unknown");
+      matchedLead = await prisma_default.lead.create({
+        data: {
+          id: `lead_${Date.now()}_${Math.floor(Math.random() * 1e3)}`,
+          name: leadName,
+          phone: leadPhone,
+          metadata: {
+            source: `sarvam_${direction}_webhook`,
+            ...mergedVars.applied_role ? { role: mergedVars.applied_role } : {}
+          }
+        }
+      });
+    }
+    const matchedPhone = phoneNumbers.find((p) => normalizeDigits(p.phoneNumber) === normalizeDigits(payload.agent_phone_number)) || phoneNumbers[0];
+    let resolvedCampaignId = null;
+    if (payload.campaign_id) {
+      const cmp = await prisma_default.campaign.findUnique({ where: { id: String(payload.campaign_id) } });
+      if (cmp) resolvedCampaignId = cmp.id;
+    }
+    const existingCall = await prisma_default.call.findFirst({
+      where: {
+        OR: [
+          { externalCallId: dedupKey },
+          ...attemptId && attemptId !== dedupKey ? [{ externalCallId: attemptId }] : []
+        ]
+      }
+    });
+    const callId = existingCall?.id || `call_${Date.now()}_${Math.floor(Math.random() * 1e3)}`;
+    const agentId = existingCall?.agentId || defaultAgent?.id || "ag_sarvam_prod_01";
+    const agentVersionId = existingCall?.agentVersionId || defaultAgent?.currentVersionId || "agv_sarvam_prod_v1";
+    const phoneNumberId = existingCall?.phoneNumberId || matchedPhone?.id || "phone_sarvam_prod_01";
+    const intelligence = callAnalyticsService.analyzeCall({
+      id: callId,
+      externalCallId: dedupKey,
+      campaignId: existingCall?.campaignId ?? resolvedCampaignId ?? void 0,
+      agentId,
+      agentVersionId,
+      leadId: existingCall?.leadId || matchedLead.id,
+      leadName: matchedLead.name,
+      leadPhone: matchedLead.phone,
+      phoneNumberId,
+      status,
+      outcome,
+      durationSeconds,
+      startedAt: startedAt.toISOString(),
+      endedAt: endedAt.toISOString(),
+      transcript,
+      extractedVariables
+    });
+    extractedVariables.intelligence = intelligence;
+    const savedCall = existingCall ? await prisma_default.call.update({
+      where: { id: existingCall.id },
+      data: {
+        externalCallId: dedupKey,
+        status,
+        outcome,
+        durationSeconds,
+        startedAt,
+        endedAt,
+        transcript,
+        extractedVariables: {
+          ...existingCall.extractedVariables || {},
+          ...extractedVariables
+        }
+      }
+    }) : await prisma_default.call.create({
+      data: {
+        id: callId,
+        externalCallId: dedupKey,
+        campaignId: resolvedCampaignId,
+        agentId,
+        agentVersionId,
+        leadId: matchedLead.id,
+        phoneNumberId,
+        status,
+        outcome,
+        durationSeconds,
+        startedAt,
+        endedAt,
+        transcript,
+        extractedVariables
+      }
+    });
+    const existingEvt = await prisma_default.webhookEvent.findUnique({ where: { externalId: dedupKey } });
+    if (existingEvt) {
+      await prisma_default.webhookEvent.update({
+        where: { id: existingEvt.id },
+        data: {
+          payload,
+          status: "processed",
+          processedAt: receivedAt,
+          error: null
+        }
+      });
+    } else {
+      await prisma_default.webhookEvent.create({
+        data: {
+          id: `wh_evt_${Date.now()}_${Math.floor(Math.random() * 1e3)}`,
+          provider: "sarvam",
+          eventType: `sarvam_${direction}_call_end`,
+          externalId: dedupKey,
+          payload,
+          status: "processed",
+          receivedAt,
+          processedAt: receivedAt
+        }
+      });
+    }
+    console.log(
+      `[Sarvam Call-End Webhook] Upserted ${direction} call ${savedCall.id} (dedupKey=${dedupKey}, status=${status}, outcome=${outcome}, duration=${durationSeconds}s)`
+    );
+    return {
+      callId: savedCall.id,
+      direction,
+      dedupKey,
+      status,
+      outcome
+    };
+  }
 };
 var webhookRepository = new WebhookRepository();
 
@@ -5909,6 +6113,9 @@ var ServerWebhookService = class {
   }
   async processSarvamWebhook(payload) {
     return webhookRepository.processSarvamWebhook(payload);
+  }
+  async processSarvamCallEnd(payload) {
+    return webhookRepository.processSarvamCallEnd(payload);
   }
   async reprocessEvent(eventId) {
     return webhookRepository.reprocessEvent(eventId);
@@ -5934,6 +6141,58 @@ webhookRoutes.get("/dead-letter", async (req, res) => {
   } catch (err) {
     res.status(500).json({ success: false, error: err?.message, timestamp: (/* @__PURE__ */ new Date()).toISOString() });
   }
+});
+webhookRoutes.post("/sarvam-call-end", async (req, res) => {
+  const rawBody = req.rawBody ?? JSON.stringify(req.body ?? {});
+  console.log("[Sarvam Call-End Webhook] Raw body received:", rawBody);
+  const forwardedProto = req.headers["x-forwarded-proto"];
+  if (process.env.VERCEL && forwardedProto && forwardedProto !== "https") {
+    return res.status(403).json({
+      success: false,
+      error: "HTTPS required for webhook delivery",
+      timestamp: (/* @__PURE__ */ new Date()).toISOString()
+    });
+  }
+  const expectedSecret = process.env.SARVAM_WEBHOOK_SECRET;
+  if (expectedSecret) {
+    const incomingSecret = req.headers["x-webhook-secret"] || req.headers["x-sarvam-secret"] || req.headers["authorization"];
+    if (!incomingSecret || incomingSecret !== expectedSecret && incomingSecret !== `Bearer ${expectedSecret}`) {
+      return res.status(401).json({
+        success: false,
+        error: "Unauthorized: Webhook secret mismatch",
+        timestamp: (/* @__PURE__ */ new Date()).toISOString()
+      });
+    }
+  }
+  const payload = req.body;
+  if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
+    return res.status(400).json({
+      success: false,
+      error: "Malformed or non-object JSON payload",
+      timestamp: (/* @__PURE__ */ new Date()).toISOString()
+    });
+  }
+  const direction = payload.campaign_id ? "outbound" : payload.deployment_id ? "inbound" : "outbound";
+  const dedupKey = payload.interaction_id || payload.attempt_id || payload.deployment_id || null;
+  if (!dedupKey) {
+    return res.status(400).json({
+      success: false,
+      error: "Missing interaction_id, attempt_id, or deployment_id in payload",
+      timestamp: (/* @__PURE__ */ new Date()).toISOString()
+    });
+  }
+  res.status(200).json({
+    success: true,
+    received: true,
+    direction,
+    dedupKey,
+    timestamp: (/* @__PURE__ */ new Date()).toISOString()
+  });
+  setImmediate(() => {
+    serverWebhookService.processSarvamCallEnd(payload).catch((err) => {
+      console.error("[Sarvam Call-End Webhook] Async processing failed:", err?.message || err);
+    });
+  });
 });
 webhookRoutes.post("/sarvam", async (req, res) => {
   try {
@@ -6411,7 +6670,24 @@ integrationRoutes.post("/calendar/book", verifyIntegrationApiKey, async (req, re
 var app = express();
 var PORT = process.env.PORT || 5e3;
 app.use(cors());
-app.use(express.json());
+app.use(
+  express.json({
+    verify: (req, _res, buf) => {
+      req.rawBody = buf.toString("utf8");
+    }
+  })
+);
+app.use((err, req, res, next) => {
+  if (err instanceof SyntaxError && "body" in err) {
+    console.error(`[Malformed JSON] ${req.method} ${req.url} | Raw body:`, req.rawBody || "<empty>");
+    return res.status(400).json({
+      success: false,
+      error: "Malformed JSON payload",
+      timestamp: (/* @__PURE__ */ new Date()).toISOString()
+    });
+  }
+  next(err);
+});
 app.use((req, res, next) => {
   if (req.url && !req.url.startsWith("/api") && req.url.startsWith("/")) {
     req.url = "/api" + req.url;

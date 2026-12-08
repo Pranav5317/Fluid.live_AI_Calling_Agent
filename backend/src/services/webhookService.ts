@@ -11,6 +11,10 @@ export class ServerWebhookService {
     return webhookRepository.processSarvamWebhook(payload);
   }
 
+  async processSarvamCallEnd(payload: Record<string, any>) {
+    return webhookRepository.processSarvamCallEnd(payload);
+  }
+
   async reprocessEvent(eventId: string): Promise<WebhookEvent> {
     return webhookRepository.reprocessEvent(eventId);
   }

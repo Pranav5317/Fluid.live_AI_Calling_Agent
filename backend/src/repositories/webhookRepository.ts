@@ -3,6 +3,7 @@ import { WebhookEvent } from '../../../packages/contracts/types';
 import { WebhookProcessingResult } from '../contracts/apiContracts';
 import { backendSarvamProvider } from '../services/sarvamProvider';
 import { callSchedulerService } from '../services/callSchedulerService';
+import { callAnalyticsService } from '../services/callAnalyticsService';
 
 export class WebhookRepository {
   async getWebhookEvents(): Promise<WebhookEvent[]> {
@@ -391,6 +392,281 @@ export class WebhookRepository {
       payload: (updated.payload as Record<string, any>) || {},
       status: updated.status as any,
       receivedAt: updated.receivedAt.toISOString(),
+    };
+  }
+
+  /**
+   * Processes Sarvam post-call end webhook payloads (both OUTBOUND and INBOUND).
+   * Idempotent via interaction_id (or attempt_id for outbound) upserts.
+   */
+  async processSarvamCallEnd(payload: Record<string, any>): Promise<{
+    callId: string;
+    direction: 'outbound' | 'inbound';
+    dedupKey: string;
+    status: string;
+    outcome: string;
+  }> {
+    const isOutbound = Boolean(payload.campaign_id);
+    const isInbound = !isOutbound && Boolean(payload.deployment_id);
+    const direction: 'outbound' | 'inbound' = isInbound ? 'inbound' : 'outbound';
+
+    const interactionId: string | null = payload.interaction_id || null;
+    const attemptId: string | null = payload.attempt_id || null;
+    const dedupKey: string | null =
+      interactionId || (isOutbound ? attemptId : null) || attemptId || payload.deployment_id || null;
+
+    if (!dedupKey) {
+      throw new Error('Payload must include interaction_id, attempt_id, or deployment_id');
+    }
+
+    const receivedAt = new Date();
+    const connectivityStatus: string | null = payload.connectivity_status ?? null;
+    const completionStatus: string | null = payload.completion_status ?? null;
+
+    const initialVars = (payload.initial_agent_variables && typeof payload.initial_agent_variables === 'object')
+      ? payload.initial_agent_variables
+      : {};
+    const finalVars = (payload.final_agent_variables && typeof payload.final_agent_variables === 'object')
+      ? payload.final_agent_variables
+      : {};
+    const outputVars = (payload.output_agent_variables && typeof payload.output_agent_variables === 'object')
+      ? payload.output_agent_variables
+      : {};
+
+    const mergedVars: Record<string, any> = {
+      ...initialVars,
+      ...finalVars,
+      ...outputVars,
+    };
+
+    // Map canonical status
+    let status: 'completed' | 'failed' = 'completed';
+    if (
+      completionStatus === 'failed' ||
+      connectivityStatus === 'failed' ||
+      connectivityStatus === 'busy' ||
+      connectivityStatus === 'no_answer'
+    ) {
+      status = 'failed';
+    }
+
+    // Map outcome defensively
+    let outcome: 'successful_contact' | 'unreachable' | 'callback_requested' | 'not_interested' =
+      'successful_contact';
+    if (
+      connectivityStatus === 'busy' ||
+      connectivityStatus === 'no_answer' ||
+      connectivityStatus === 'failed' ||
+      completionStatus === 'failed'
+    ) {
+      outcome = 'unreachable';
+    } else if (
+      mergedVars.screening_status === 'callback_requested' ||
+      mergedVars.follow_up_preference === 'callback'
+    ) {
+      outcome = 'callback_requested';
+    } else if (
+      mergedVars.screening_status === 'not_interested' ||
+      mergedVars.interest_level === 'not_interested'
+    ) {
+      outcome = 'not_interested';
+    }
+
+    const durationSeconds = Math.max(0, Math.round(Number(payload.duration ?? 0) || 0));
+    const startedAt = payload.start_datetime
+      ? new Date(payload.start_datetime)
+      : payload.executed_at
+      ? new Date(payload.executed_at)
+      : new Date(receivedAt.getTime() - durationSeconds * 1000);
+    const endedAt = payload.end_datetime ? new Date(payload.end_datetime) : receivedAt;
+
+    // Map interaction_transcript: [{ role: 'user' | 'agent', en_text, indic_text }]
+    const transcript = Array.isArray(payload.interaction_transcript)
+      ? payload.interaction_transcript.map((turn: any, idx: number) => ({
+          id: `t_${idx + 1}`,
+          speaker: turn?.role === 'agent' || turn?.role === 'assistant' ? ('agent' as const) : ('lead' as const),
+          text: turn?.en_text || turn?.indic_text || '',
+          ...(turn?.indic_text ? { indicText: turn.indic_text } : {}),
+          timestampSeconds: (idx + 1) * 4,
+        }))
+      : [];
+
+    const extractedVariables: Record<string, any> = {
+      ...mergedVars,
+      _direction: direction,
+      _sarvam_interaction_id: interactionId,
+      _attempt_id: attemptId,
+      _recording_url: payload.recording_url ?? null,
+      _completion_status: completionStatus,
+      _connectivity_status: connectivityStatus,
+      _next_action_status: payload.next_action_status ?? null,
+      _failure_reason: payload.failure_reason ?? null,
+      _retry_attempt: payload.retry_attempt ?? null,
+      _cohort_id: payload.cohort_id ?? null,
+      _deployment_id: payload.deployment_id ?? null,
+      _agent_phone_number: payload.agent_phone_number ?? null,
+      _user_phone_number: payload.user_phone_number ?? null,
+      _output_agent_variables: payload.output_agent_variables ?? null,
+      _metadata: payload.metadata ?? null,
+    };
+
+    const normalizeDigits = (phone?: string | null) => (phone || '').replace(/\D/g, '').slice(-10);
+    const callerDigits = normalizeDigits(payload.user_phone_number);
+
+    const [defaultAgent, allLeads, phoneNumbers] = await Promise.all([
+      prisma.agent.findFirst(),
+      prisma.lead.findMany(),
+      prisma.phoneNumber.findMany(),
+    ]);
+
+    // Match existing lead by phone number or user_identifier / user_name
+    let matchedLead =
+      (callerDigits ? allLeads.find(l => normalizeDigits(l.phone) === callerDigits) : undefined) ||
+      (payload.user_identifier ? allLeads.find(l => l.id === payload.user_identifier) : undefined) ||
+      (mergedVars.user_name
+        ? allLeads.find(l => l.name.trim().toLowerCase() === String(mergedVars.user_name).trim().toLowerCase())
+        : undefined);
+
+    if (!matchedLead) {
+      const leadName =
+        String(mergedVars.user_name || '').trim() ||
+        String(payload.user_identifier || '').trim() ||
+        String(payload.user_phone_number || '').trim() ||
+        (direction === 'inbound' ? 'Inbound Caller' : 'Outbound Contact');
+      const leadPhone = String(payload.user_phone_number || 'Unknown');
+      matchedLead = await prisma.lead.create({
+        data: {
+          id: `lead_${Date.now()}_${Math.floor(Math.random() * 1000)}`,
+          name: leadName,
+          phone: leadPhone,
+          metadata: {
+            source: `sarvam_${direction}_webhook`,
+            ...(mergedVars.applied_role ? { role: mergedVars.applied_role } : {}),
+          },
+        },
+      });
+    }
+
+    const matchedPhone =
+      phoneNumbers.find(p => normalizeDigits(p.phoneNumber) === normalizeDigits(payload.agent_phone_number)) ||
+      phoneNumbers[0];
+
+    // Verify campaignId exists if provided (avoid FK violation if Sarvam sends external campaign UUID)
+    let resolvedCampaignId: string | null = null;
+    if (payload.campaign_id) {
+      const cmp = await prisma.campaign.findUnique({ where: { id: String(payload.campaign_id) } });
+      if (cmp) resolvedCampaignId = cmp.id;
+    }
+
+    // Check existing call by interaction_id OR attempt_id for idempotent upsert
+    const existingCall = await prisma.call.findFirst({
+      where: {
+        OR: [
+          { externalCallId: dedupKey },
+          ...(attemptId && attemptId !== dedupKey ? [{ externalCallId: attemptId }] : []),
+        ],
+      },
+    });
+
+    const callId = existingCall?.id || `call_${Date.now()}_${Math.floor(Math.random() * 1000)}`;
+    const agentId = existingCall?.agentId || defaultAgent?.id || 'ag_sarvam_prod_01';
+    const agentVersionId = existingCall?.agentVersionId || defaultAgent?.currentVersionId || 'agv_sarvam_prod_v1';
+    const phoneNumberId = existingCall?.phoneNumberId || matchedPhone?.id || 'phone_sarvam_prod_01';
+
+    // Compute Conversational Intelligence before saving
+    const intelligence = callAnalyticsService.analyzeCall({
+      id: callId,
+      externalCallId: dedupKey,
+      campaignId: existingCall?.campaignId ?? resolvedCampaignId ?? undefined,
+      agentId,
+      agentVersionId,
+      leadId: existingCall?.leadId || matchedLead.id,
+      leadName: matchedLead.name,
+      leadPhone: matchedLead.phone,
+      phoneNumberId,
+      status,
+      outcome,
+      durationSeconds,
+      startedAt: startedAt.toISOString(),
+      endedAt: endedAt.toISOString(),
+      transcript,
+      extractedVariables,
+    });
+    extractedVariables.intelligence = intelligence;
+
+    const savedCall = existingCall
+      ? await prisma.call.update({
+          where: { id: existingCall.id },
+          data: {
+            externalCallId: dedupKey,
+            status,
+            outcome,
+            durationSeconds,
+            startedAt,
+            endedAt,
+            transcript: transcript as any,
+            extractedVariables: {
+              ...((existingCall.extractedVariables as Record<string, any>) || {}),
+              ...extractedVariables,
+            } as any,
+          },
+        })
+      : await prisma.call.create({
+          data: {
+            id: callId,
+            externalCallId: dedupKey,
+            campaignId: resolvedCampaignId,
+            agentId,
+            agentVersionId,
+            leadId: matchedLead.id,
+            phoneNumberId,
+            status,
+            outcome,
+            durationSeconds,
+            startedAt,
+            endedAt,
+            transcript: transcript as any,
+            extractedVariables: extractedVariables as any,
+          },
+        });
+
+    // Upsert audit WebhookEvent idempotently
+    const existingEvt = await prisma.webhookEvent.findUnique({ where: { externalId: dedupKey } });
+    if (existingEvt) {
+      await prisma.webhookEvent.update({
+        where: { id: existingEvt.id },
+        data: {
+          payload: payload as any,
+          status: 'processed',
+          processedAt: receivedAt,
+          error: null,
+        },
+      });
+    } else {
+      await prisma.webhookEvent.create({
+        data: {
+          id: `wh_evt_${Date.now()}_${Math.floor(Math.random() * 1000)}`,
+          provider: 'sarvam',
+          eventType: `sarvam_${direction}_call_end`,
+          externalId: dedupKey,
+          payload: payload as any,
+          status: 'processed',
+          receivedAt,
+          processedAt: receivedAt,
+        },
+      });
+    }
+
+    console.log(
+      `[Sarvam Call-End Webhook] Upserted ${direction} call ${savedCall.id} (dedupKey=${dedupKey}, status=${status}, outcome=${outcome}, duration=${durationSeconds}s)`
+    );
+
+    return {
+      callId: savedCall.id,
+      direction,
+      dedupKey,
+      status,
+      outcome,
     };
   }
 }

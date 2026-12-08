@@ -18,7 +18,26 @@ const app = express();
 const PORT = process.env.PORT || 5000;
 
 app.use(cors());
-app.use(express.json());
+app.use(
+  express.json({
+    verify: (req: any, _res, buf) => {
+      req.rawBody = buf.toString('utf8');
+    },
+  })
+);
+
+// Log raw body and return 400 on malformed JSON
+app.use((err: any, req: express.Request, res: express.Response, next: express.NextFunction) => {
+  if (err instanceof SyntaxError && 'body' in err) {
+    console.error(`[Malformed JSON] ${req.method} ${req.url} | Raw body:`, (req as any).rawBody || '<empty>');
+    return res.status(400).json({
+      success: false,
+      error: 'Malformed JSON payload',
+      timestamp: new Date().toISOString(),
+    });
+  }
+  next(err);
+});
 
 // Normalize URL in case serverless gateway stripped the /api prefix
 app.use((req, res, next) => {
