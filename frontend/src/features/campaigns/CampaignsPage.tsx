@@ -265,8 +265,8 @@ export const CampaignsPage: React.FC = () => {
   return (
     <div className="space-y-6">
       <PageHeader
-        title="Campaigns Workspace"
-        description="Build, schedule, launch and manage automated AI voice calling campaigns."
+        title="Campaigns"
+        description="Create, schedule, and manage automated AI voice calling campaigns."
         actions={
           <div className="flex items-center gap-2">
             <Button
@@ -341,9 +341,8 @@ export const CampaignsPage: React.FC = () => {
                 : 'text-slate-600 hover:text-slate-900 hover:bg-white/60'
             )}
           >
-            <CalendarClock className={activeTab === 'scheduler' ? 'h-4 w-4 text-indigo-600' : 'h-4 w-4 text-slate-400'} />
-            <span>Autonomous Scheduler</span>
-            <span className="h-2 w-2 rounded-full bg-emerald-500 animate-pulse" />
+            <CalendarClock className={activeTab === 'scheduler' ? 'h-4 w-4 text-blue-600' : 'h-4 w-4 text-slate-400'} />
+            <span>Call Schedule</span>
           </button>
 
           <button
@@ -357,29 +356,28 @@ export const CampaignsPage: React.FC = () => {
             )}
           >
             <RotateCw className={activeTab === 'cadence' ? 'h-4 w-4 text-blue-600' : 'h-4 w-4 text-slate-400'} />
-            <span>Retry & Cadence Queue</span>
+            <span>Follow-up Queue</span>
           </button>
         </div>
       </div>
 
       {activeTab === 'campaigns' && (
         <div className="space-y-6">
-          {/* Dispatch Engine Banner */}
-          <div className="p-4 rounded-xl border border-slate-200 bg-white flex flex-col sm:flex-row sm:items-center justify-between gap-4 shadow-xs">
+          {/* Calling Hours Summary */}
+          <div className="p-4 rounded-2xl border border-slate-200/80 bg-white flex flex-col sm:flex-row sm:items-center justify-between gap-4 shadow-xs">
             <div className="flex items-center gap-3.5">
-              <span className="p-2.5 rounded-lg bg-blue-50 text-blue-600 border border-blue-100">
+              <span className="p-2.5 rounded-xl bg-blue-50 text-blue-600 border border-blue-100">
                 <CalendarClock className="h-5 w-5" />
               </span>
               <div>
                 <div className="flex items-center gap-2">
-                  <p className="font-semibold text-slate-900 text-sm">Campaign Dispatch Engine</p>
-                  <span className="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200 flex items-center gap-1.5">
-                    <span className="h-1.5 w-1.5 rounded-full bg-emerald-500 animate-pulse" />
+                  <p className="font-semibold text-slate-900 text-sm">Auto-Dialing Schedule</p>
+                  <span className="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200">
                     Active
                   </span>
                 </div>
                 <p className="text-xs text-slate-500 mt-0.5">
-                  Calling hours (10:00 AM – 7:30 PM IST) • 24h retry guard • Dynamic concurrency pacing
+                  Calling hours: 10:00 AM – 8:30 PM IST (Mon–Sat) • Automatic follow-ups enabled
                 </p>
               </div>
             </div>
@@ -390,7 +388,7 @@ export const CampaignsPage: React.FC = () => {
               rightIcon={<ArrowRight className="h-3.5 w-3.5" />}
               className="text-xs shrink-0 font-medium"
             >
-              Scheduler Settings
+              View Schedule
             </Button>
           </div>
 

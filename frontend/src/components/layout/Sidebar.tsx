@@ -44,10 +44,10 @@ export const Sidebar: React.FC<SidebarProps> = ({
 }) => {
   const navItems: { route: NavRoute; label: string; icon: React.ReactNode; badge?: string }[] = [
     { route: 'dashboard', label: 'Dashboard', icon: <LayoutDashboard className="h-4 w-4" /> },
-    { route: 'leads', label: 'Leads', icon: <Users className="h-4 w-4" /> },
+    { route: 'leads', label: 'Candidates', icon: <Users className="h-4 w-4" /> },
     { route: 'campaigns', label: 'Campaigns', icon: <Megaphone className="h-4 w-4" /> },
-    { route: 'agents', label: 'Call Agents', icon: <Bot className="h-4 w-4" /> },
-    { route: 'calls', label: 'Calls', icon: <PhoneCall className="h-4 w-4" /> },
+    { route: 'agents', label: 'Voice Agents', icon: <Bot className="h-4 w-4" /> },
+    { route: 'calls', label: 'Call Logs', icon: <PhoneCall className="h-4 w-4" /> },
     { route: 'phoneNumbers', label: 'Phone Numbers', icon: <Hash className="h-4 w-4" /> },
     { route: 'billing', label: 'Usage & Costs', icon: <BarChart3 className="h-4 w-4" /> },
   ];
@@ -70,7 +70,6 @@ export const Sidebar: React.FC<SidebarProps> = ({
               <span className="font-bold text-slate-900 tracking-tight text-base leading-tight flex items-center gap-1 font-sans">
                 fluid<span className="text-blue-600">.</span>live
               </span>
-              <span className="text-[10px] text-slate-400 font-semibold tracking-wider uppercase">Voice AI Suite</span>
             </div>
           )}
         </div>
@@ -86,9 +85,6 @@ export const Sidebar: React.FC<SidebarProps> = ({
 
       {/* Main Navigation Links */}
       <div className="flex-1 overflow-y-auto px-3 py-4 space-y-1">
-        <div className="px-3 pb-2 text-[10px] font-bold uppercase tracking-wider text-slate-400 font-mono">
-          {!isCollapsed && 'Platform Core'}
-        </div>
         {navItems.map(item => {
           const isActive = activeRoute === item.route;
           return (

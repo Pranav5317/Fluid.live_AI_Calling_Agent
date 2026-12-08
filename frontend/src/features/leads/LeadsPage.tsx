@@ -246,8 +246,8 @@ export const LeadsPage: React.FC = () => {
   return (
     <div className="space-y-6">
       <PageHeader
-        title="Candidate Leads Directory"
-        description="Manage candidate contact cards, portal application facts, scheduled screening calls, and voice outreach."
+        title="Candidates"
+        description="View candidate profiles, verify application details, and place or schedule screening calls."
         actions={
           <div className="flex gap-2">
             <Button

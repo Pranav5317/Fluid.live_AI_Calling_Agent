@@ -118,41 +118,41 @@ export const AutonomousSchedulerCard: React.FC<AutonomousSchedulerCardProps> = (
   const runningCampaigns = schedulerData?.runningCampaigns || 0;
 
   return (
-    <Card noPadding className="border-slate-200 shadow-xs overflow-hidden rounded-xl">
+    <Card noPadding className="border-slate-200/80 shadow-xs overflow-hidden rounded-2xl">
       {/* Top Header */}
-      <div className="p-6 border-b border-slate-800 bg-slate-900 text-white">
+      <div className="p-6 border-b border-slate-200/80 bg-white text-slate-900">
         <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-5">
           <div>
             <div className="flex items-center gap-3">
-              <span className="p-2.5 rounded-xl bg-white/10 text-slate-200 border border-white/10 shadow-xs">
-                <CalendarClock className="h-5 w-5 text-blue-400" />
+              <span className="p-2.5 rounded-xl bg-blue-50 text-blue-600 border border-blue-100">
+                <CalendarClock className="h-5 w-5" />
               </span>
               <div>
                 <div className="flex items-center gap-2.5">
-                  <h3 className="text-base font-bold text-white tracking-tight">
-                    Telephony Dispatch Scheduler
+                  <h3 className="text-base font-bold text-slate-950 tracking-tight">
+                    Call Schedule & Calling Hours
                   </h3>
-                  <span className="text-[10px] font-mono font-bold bg-emerald-500/20 text-emerald-300 border border-emerald-400/30 px-2 py-0.5 rounded-full uppercase flex items-center gap-1.5 shadow-xs">
-                    <Radio className="h-2.5 w-2.5 animate-pulse text-emerald-400" />
+                  <span className="text-[11px] font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200 px-2.5 py-0.5 rounded-full flex items-center gap-1.5">
+                    <Radio className="h-3 w-3 text-emerald-600" />
                     Active
                   </span>
                 </div>
-                <p className="text-xs text-slate-400 mt-1 leading-relaxed max-w-2xl">
-                  Automates outbound dialing with TRAI calling hours guardrails, dynamic time-shifting, and anti-fatigue backoffs.
+                <p className="text-xs text-slate-500 mt-1 leading-relaxed max-w-2xl">
+                  Automatically paces outbound calls during legal calling hours (10:00 AM – 8:30 PM IST) and handles follow-up callbacks.
                 </p>
               </div>
             </div>
           </div>
 
           <div className="flex flex-wrap items-center gap-2.5">
-            <label className="flex items-center gap-2 text-xs text-blue-100 bg-white/10 border border-white/15 px-3.5 py-2 rounded-full cursor-pointer hover:bg-white/15 transition-colors select-none">
+            <label className="flex items-center gap-2 text-xs text-slate-700 bg-slate-50 border border-slate-200 px-3 py-1.5 rounded-lg cursor-pointer hover:bg-slate-100 transition-colors select-none">
               <input
                 type="checkbox"
                 checked={forceBypassWindow}
                 onChange={e => setForceBypassWindow(e.target.checked)}
-                className="rounded border-white/20 text-[#1D4ED8] focus:ring-0 cursor-pointer"
+                className="rounded border-slate-300 text-blue-600 focus:ring-0 cursor-pointer"
               />
-              <span className="text-[11px] font-medium">Override Window Restrictions</span>
+              <span className="text-xs font-medium">Call outside hours</span>
             </label>
 
             <Button
@@ -160,9 +160,9 @@ export const AutonomousSchedulerCard: React.FC<AutonomousSchedulerCardProps> = (
               variant="outline"
               onClick={() => fetchSchedulerStatus()}
               leftIcon={<RotateCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />}
-              className="border-white/20 bg-white/10 text-white hover:bg-white/20 text-xs font-semibold rounded-full"
+              className="text-xs font-medium"
             >
-              Sync
+              Refresh
             </Button>
 
             <Button
@@ -170,10 +170,10 @@ export const AutonomousSchedulerCard: React.FC<AutonomousSchedulerCardProps> = (
               variant="outline"
               onClick={() => handleTriggerTick(true)}
               isLoading={dryRunning}
-              leftIcon={<ShieldCheck className="h-3.5 w-3.5 text-emerald-300" />}
-              className="border-emerald-400/30 bg-emerald-500/15 text-emerald-100 hover:bg-emerald-500/25 text-xs font-semibold"
+              leftIcon={<ShieldCheck className="h-3.5 w-3.5 text-emerald-600" />}
+              className="text-xs font-medium"
             >
-              Simulate Run (Dry Run)
+              Test Run
             </Button>
 
             <Button
@@ -181,33 +181,33 @@ export const AutonomousSchedulerCard: React.FC<AutonomousSchedulerCardProps> = (
               onClick={() => handleTriggerTick(false)}
               isLoading={ticking}
               leftIcon={<Zap className="h-3.5 w-3.5" />}
-              className="bg-blue-600 hover:bg-blue-700 text-white font-semibold text-xs shadow-sm"
+              className="text-xs font-semibold"
             >
-              Execute Dispatch Cycle Now
+              Run Now
             </Button>
           </div>
         </div>
 
         {/* Legal Calling Window Status Bar */}
-        <div className="mt-5 pt-4 border-t border-white/10 flex flex-wrap items-center justify-between gap-3 text-xs">
-          <div className="flex items-center gap-3">
+        <div className="mt-5 pt-4 border-t border-slate-100 flex flex-wrap items-center justify-between gap-3 text-xs">
+          <div className="flex items-center gap-2.5">
             <span
-              className={`h-2.5 w-2.5 rounded-full ${
-                windowInfo?.isOpen ? 'bg-emerald-400 animate-ping' : 'bg-amber-400'
+              className={`h-2 w-2 rounded-full ${
+                windowInfo?.isOpen ? 'bg-emerald-500' : 'bg-amber-500'
               }`}
             />
-            <span className="font-semibold text-white">
+            <span className="font-semibold text-slate-800">
               {windowInfo?.isOpen
-                ? `Calling Window Active • ${windowInfo.currentISTTime} (${windowInfo.dayOfWeek})`
-                : `Calling Window Paused • ${windowInfo?.currentISTTime || 'Outside Hours'} (${windowInfo?.dayOfWeek})`}
+                ? `Calling Hours Open • ${windowInfo.currentISTTime} (${windowInfo.dayOfWeek})`
+                : `Calling Hours Paused • ${windowInfo?.currentISTTime || 'Outside Hours'} (${windowInfo?.dayOfWeek})`}
             </span>
-            <span className="text-blue-200/60 font-mono text-[11px]">
-              • Rules: {windowInfo?.windowRules || '10:00 AM - 8:30 PM IST'}
+            <span className="text-slate-400 text-[11px]">
+              • {windowInfo?.windowRules || '10:00 AM - 8:30 PM IST'}
             </span>
           </div>
 
           {!windowInfo?.isOpen && windowInfo?.nextWindowStart && (
-            <span className="text-amber-300 text-[11px] font-mono flex items-center gap-1.5 bg-amber-500/10 border border-amber-500/20 px-2.5 py-1 rounded-full">
+            <span className="text-amber-700 text-[11px] font-medium flex items-center gap-1.5 bg-amber-50 border border-amber-200 px-2.5 py-1 rounded-full">
               <Clock className="h-3.5 w-3.5" />
               <span>Resumes: {formatDate(windowInfo.nextWindowStart)}</span>
             </span>
