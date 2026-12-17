@@ -18,12 +18,12 @@ export const Input = React.forwardRef<HTMLInputElement, InputProps>(
         {label && (
           <label
             htmlFor={inputId}
-            className="block text-xs font-semibold uppercase tracking-wider text-slate-700 font-mono"
+            className="block text-xs font-medium text-slate-700"
           >
             {label}
           </label>
         )}
-        <div className="relative rounded-xl shadow-2xs">
+        <div className="relative rounded-lg">
           {leftIcon && (
             <div className="pointer-events-none absolute inset-y-0 left-0 flex items-center pl-3.5 text-slate-400">
               {leftIcon}

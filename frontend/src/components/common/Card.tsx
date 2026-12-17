@@ -11,7 +11,7 @@ export const Card = React.forwardRef<HTMLDivElement, CardProps>(
       <div
         ref={ref}
         className={cn(
-          'rounded-2xl border border-slate-200/80 bg-white shadow-xs transition-all duration-200 text-slate-900',
+          'rounded-xl border border-stone-200/90 bg-white shadow-[0_1px_2px_rgba(28,25,23,0.04)] text-slate-900',
           !noPadding && 'p-6',
           className
         )}

@@ -26,23 +26,23 @@ export const MetricCard: React.FC<MetricCardProps> = ({
   return (
     <div
       className={cn(
-        'rounded-2xl border border-slate-200/80 bg-white p-5 shadow-xs flex flex-col justify-between transition-all duration-200 hover:border-slate-300 hover:shadow-sm group',
+        'rounded-xl border border-stone-200/90 bg-white p-5 shadow-[0_1px_2px_rgba(28,25,23,0.04)] flex flex-col justify-between transition-colors hover:border-stone-300',
         className
       )}
     >
-      <div className="flex items-center justify-between">
-        <span className="text-[11px] font-bold uppercase tracking-wider text-slate-500 font-mono">
+      <div className="flex items-center justify-between gap-2">
+        <span className="text-xs font-medium text-slate-500">
           {title}
         </span>
         {icon && (
-          <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-blue-50 border border-blue-100 text-blue-600 shadow-2xs transition-transform group-hover:scale-105">
+          <div className="text-slate-400 shrink-0">
             {icon}
           </div>
         )}
       </div>
 
-      <div className="mt-3">
-        <div className="text-2xl sm:text-3xl font-extrabold text-slate-950 tracking-tight font-sans">
+      <div className="mt-2.5">
+        <div className="text-2xl sm:text-3xl font-semibold text-slate-950 tracking-tight tabular-nums font-sans">
           {value}
         </div>
 
@@ -51,10 +51,10 @@ export const MetricCard: React.FC<MetricCardProps> = ({
             {trendPercentage !== undefined && (
               <span
                 className={cn(
-                  'inline-flex items-center font-bold rounded-md px-2 py-0.5 text-[10px] font-mono border shadow-2xs',
+                  'inline-flex items-center font-medium rounded-md px-1.5 py-0.5 text-[11px]',
                   isPositive
-                    ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
-                    : 'bg-rose-50 text-rose-700 border-rose-200'
+                    ? 'bg-emerald-50 text-emerald-700'
+                    : 'bg-rose-50 text-rose-700'
                 )}
               >
                 {isPositive ? (

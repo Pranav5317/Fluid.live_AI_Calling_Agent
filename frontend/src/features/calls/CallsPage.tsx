@@ -23,7 +23,6 @@ import {
   CheckCircle2,
   AlertTriangle,
   Clock,
-  Sparkles,
   TrendingUp,
   BarChart2,
   Target,
@@ -347,14 +346,13 @@ export const CallsPage: React.FC = () => {
                       {call.outcome ? call.outcome.replace('_', ' ') : 'initiated'}
                     </Badge>
 
-                    <span className={`inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-xs font-semibold ${
+                    <span className={`inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium ${
                       overallSent === 'positive'
                         ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
                         : overallSent === 'negative'
                         ? 'bg-rose-50 text-rose-700 border border-rose-200'
                         : 'bg-slate-100 text-slate-700 border border-slate-200'
                     }`}>
-                      <Sparkles className="h-3 w-3" />
                       <span className="capitalize">{overallSent}</span>
                     </span>
 

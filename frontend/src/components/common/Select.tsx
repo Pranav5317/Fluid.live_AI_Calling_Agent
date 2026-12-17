@@ -24,12 +24,12 @@ export const Select = React.forwardRef<HTMLSelectElement, SelectProps>(
         {label && (
           <label
             htmlFor={selectId}
-            className="block text-xs font-semibold uppercase tracking-wider text-slate-700 font-mono"
+            className="block text-xs font-medium text-slate-700"
           >
             {label}
           </label>
         )}
-        <div className="relative rounded-xl shadow-2xs">
+        <div className="relative rounded-lg">
           <select
             ref={ref}
             id={selectId}

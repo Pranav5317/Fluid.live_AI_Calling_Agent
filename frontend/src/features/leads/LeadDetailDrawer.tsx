@@ -47,7 +47,7 @@ export const LeadDetailDrawer: React.FC<LeadDetailDrawerProps> = ({
   leadId,
   refreshKey = 0,
   onClose,
-  onCallInitiated,
+  onCallInitiated,  
   onEditLead,
 }) => {
   const [timelineData, setTimelineData] = useState<any | null>(null);
