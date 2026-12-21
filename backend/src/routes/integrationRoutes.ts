@@ -1,6 +1,8 @@
 import { Router } from 'express';
 import prisma from '../lib/prisma';
 import { leadRepository } from '../repositories/leadRepository';
+import { callSchedulerService } from '../services/callSchedulerService';
+import { waitUntil } from '@vercel/functions';
 
 export const integrationRoutes = Router();
 
@@ -50,7 +52,14 @@ function buildIntervalMetadata(dateKey: string, startTime: string, endTime: stri
 
 function verifyIntegrationApiKey(req: any, res: any, next: any) {
   const expected = process.env.INTEGRATION_API_KEY;
-  if (!expected) return next();
+  // These endpoints add people and trigger real calls: never leave them open.
+  if (!expected) {
+    return res.status(503).json({
+      success: false,
+      error: 'INTEGRATION_API_KEY is not configured on the calling agent.',
+      timestamp: new Date().toISOString(),
+    });
+  }
   const provided =
     (req.headers['x-api-key'] as string) ||
     (req.headers['authorization'] as string)?.replace(/^Bearer\s+/i, '');
@@ -143,8 +152,11 @@ integrationRoutes.post('/ats/leads', verifyIntegrationApiKey, async (req, res) =
       preferredDate,
       startTime,
       endTime,
-      campaignId,
+      candidate_id,
+      job_id,
+      reason,
     } = req.body || {};
+    const campaignId = req.body?.campaignId || process.env.FLUIDJOBS_CAMPAIGN_ID || undefined;
 
     if (!name || !phone) {
       return res.status(400).json({
@@ -165,6 +177,9 @@ integrationRoutes.post('/ats/leads', verifyIntegrationApiKey, async (req, res) =
       portal_work_mode: portal_work_mode || '',
       company: company || '',
       source: 'ats_webhook',
+      ...(candidate_id ? { fluidjobs_candidate_id: String(candidate_id) } : {}),
+      ...(job_id ? { fluidjobs_job_id: String(job_id) } : {}),
+      ...(reason ? { last_sync_reason: String(reason) } : {}),
     };
 
     const dateKey = preferredDate || getTodayIstDate();
@@ -202,13 +217,40 @@ integrationRoutes.post('/ats/leads', verifyIntegrationApiKey, async (req, res) =
             phone: String(phone).trim(),
             email: email ? String(email).trim() : undefined,
             metadata: baseMeta,
-          },
-          campaignId
+          }
         );
+
+    // Queue a verification call: a new candidate is enrolled; an existing one whose
+    // data changed gets a fresh queue entry, unless a call is already pending.
+    let queued = false;
+    if (campaignId && !(existing?.doNotCall)) {
+      const entry = await prisma.campaignLead.findUnique({
+        where: { campaignId_leadId: { campaignId, leadId: lead.id } },
+      });
+      if (!entry) {
+        await leadRepository.enrollLeadInCampaign(lead.id, campaignId);
+        queued = true;
+      } else if (!['calling', 'queued', 'untouched', 'dnc_blocked'].includes(entry.status)) {
+        await prisma.campaignLead.update({
+          where: { id: entry.id },
+          data: { status: 'queued', attemptCount: 0, nextAttemptAt: null, completedAt: null },
+        });
+        queued = true;
+      }
+    }
+
+    // Dial straight away instead of waiting for the next scheduler heartbeat.
+    // Outside the calling window the tick does nothing and the heartbeat picks it up at 10 AM.
+    if (queued) {
+      const tick = callSchedulerService.runSchedulerTick({ leadId: lead.id }).catch((err: any) =>
+        console.warn('[ATS intake] Immediate dispatch failed:', err?.message)
+      );
+      if (process.env.VERCEL) waitUntil(tick);
+    }
 
     res.status(existing ? 200 : 201).json({
       success: true,
-      data: { lead, updatedExisting: Boolean(existing) },
+      data: { lead, updatedExisting: Boolean(existing), queued },
       timestamp: new Date().toISOString(),
     });
   } catch (err: any) {

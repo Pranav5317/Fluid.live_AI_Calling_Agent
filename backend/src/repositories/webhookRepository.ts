@@ -5,7 +5,78 @@ import { backendSarvamProvider } from '../services/sarvamProvider';
 import { callSchedulerService } from '../services/callSchedulerService';
 import { callAnalyticsService } from '../services/callAnalyticsService';
 
+type QueueInfo = {
+  queueStatus: string;
+  attemptCount: number;
+  maxAttempts: number;
+  nextAttemptAt: string | null;
+};
+
+type PostCallContext = {
+  callId: string;
+  leadId: string;
+  campaignId: string | null;
+  status: string;
+  outcome?: string;
+  extractedVariables: Record<string, any>;
+} & Partial<QueueInfo>;
+
+// Results sent to the portal carry a shared secret so it can reject forged posts.
+function outboundHeaders(provider: string): Record<string, string> {
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  if (provider === 'ats_outbound' && process.env.ATS_WEBHOOK_SECRET) {
+    headers['x-webhook-secret'] = process.env.ATS_WEBHOOK_SECRET;
+  }
+  return headers;
+}
+
 export class WebhookRepository {
+  /**
+   * Moves a lead's campaign queue entry on after a call ends: completed, callback,
+   * retry (snapped into the calling window) or exhausted. Shared by both Sarvam receivers.
+   */
+  private async updateQueueAfterCall(
+    db: any,
+    p: { campaignId: string; leadId: string; isCompleted: boolean; outcome: string; extracted: Record<string, any>; receivedAt: Date }
+  ): Promise<QueueInfo | null> {
+    const cmpLead = await db.campaignLead.findUnique({
+      where: { campaignId_leadId: { campaignId: p.campaignId, leadId: p.leadId } },
+    });
+    if (!cmpLead) return null;
+
+    const maxAttempts = callSchedulerService.getPolicy().maxAttempts;
+    // The scheduler already counted this attempt when it dialled (status 'calling').
+    const attemptCount = cmpLead.status === 'calling' ? cmpLead.attemptCount : cmpLead.attemptCount + 1;
+    const requestedCallback = p.extracted?.callback_time;
+
+    let nextStatus = p.isCompleted ? 'completed' : 'retry_scheduled';
+    let nextAttemptAt: Date | null = null;
+
+    if (requestedCallback && !isNaN(new Date(requestedCallback).getTime())) {
+      nextStatus = 'callback';
+      nextAttemptAt = callSchedulerService.snapToCallingWindow(new Date(requestedCallback));
+    } else if (!p.isCompleted) {
+      if (attemptCount >= maxAttempts) {
+        nextStatus = 'exhausted';
+      } else {
+        nextAttemptAt = callSchedulerService.calculateNextAttempt(attemptCount, p.outcome);
+      }
+    }
+
+    await db.campaignLead.update({
+      where: { id: cmpLead.id },
+      data: {
+        status: nextStatus,
+        attemptCount,
+        lastAttemptAt: p.receivedAt,
+        nextAttemptAt,
+        ...(p.isCompleted ? { completedAt: p.receivedAt } : {}),
+      },
+    });
+
+    return { queueStatus: nextStatus, attemptCount, maxAttempts, nextAttemptAt: nextAttemptAt?.toISOString() ?? null };
+  }
+
   async getWebhookEvents(): Promise<WebhookEvent[]> {
     const list = await prisma.webhookEvent.findMany({
       orderBy: { receivedAt: 'desc' },
@@ -70,14 +141,8 @@ export class WebhookRepository {
         },
       });
 
-      let sideEffectContext: {
-        callId: string;
-        leadId: string;
-        campaignId: string | null;
-        status: string;
-        outcome?: string;
-        extractedVariables: Record<string, any>;
-      } | null = null;
+      let sideEffectContext: PostCallContext | null = null;
+      let queueInfo: QueueInfo | null = null;
       const extracted = (norm.extractedVariables || {}) as Record<string, any>;
 
       // Handle Call Lifecycle Correlation if externalCallId is present
@@ -176,41 +241,14 @@ export class WebhookRepository {
             },
           });
 
-          const cmpLead = await tx.campaignLead.findUnique({
-            where: { campaignId_leadId: { campaignId, leadId: existingCall.leadId } },
+          queueInfo = await this.updateQueueAfterCall(tx, {
+            campaignId,
+            leadId: existingCall.leadId,
+            isCompleted: norm.canonicalStatus === 'completed' && norm.outcome !== 'unreachable',
+            outcome: norm.outcome || 'unreachable',
+            extracted,
+            receivedAt,
           });
-
-          if (cmpLead) {
-            const newAttemptCount = cmpLead.attemptCount + 1;
-            const isCompleted = norm.canonicalStatus === 'completed' && norm.outcome !== 'unreachable';
-            const requestedCallback = (norm.extractedVariables as any)?.callback_time;
-
-            let nextStatus = isCompleted ? 'completed' : 'retry_scheduled';
-            let nextAttemptAt: Date | null = null;
-
-            if (requestedCallback) {
-              nextStatus = 'callback';
-              nextAttemptAt = callSchedulerService.snapToCallingWindow(new Date(requestedCallback));
-            } else if (!isCompleted) {
-              if (newAttemptCount >= callSchedulerService.getPolicy().maxAttempts) {
-                nextStatus = 'exhausted';
-                nextAttemptAt = null;
-              } else {
-                nextAttemptAt = callSchedulerService.calculateNextAttempt(newAttemptCount, norm.outcome || 'unreachable');
-              }
-            }
-
-            await tx.campaignLead.update({
-              where: { id: cmpLead.id },
-              data: {
-                status: nextStatus,
-                attemptCount: newAttemptCount,
-                lastAttemptAt: receivedAt,
-                nextAttemptAt,
-                ...(isCompleted ? { completedAt: receivedAt } : {}),
-              },
-            });
-          }
         }
         if (existingCall) {
           sideEffectContext = {
@@ -220,6 +258,7 @@ export class WebhookRepository {
             status: norm.canonicalStatus,
             outcome: norm.outcome,
             extractedVariables: extracted,
+            ...(queueInfo || {}),
           };
 
           if (extracted.do_not_call === true || extracted.opt_out === true) {
@@ -257,14 +296,7 @@ export class WebhookRepository {
     });
   }
 
-  private async dispatchPostCallWebhooks(ctx: {
-    callId: string;
-    leadId: string;
-    campaignId: string | null;
-    status: string;
-    outcome?: string;
-    extractedVariables: Record<string, any>;
-  }) {
+  private async dispatchPostCallWebhooks(ctx: PostCallContext) {
     const lead = await prisma.lead.findUnique({ where: { id: ctx.leadId } });
     if (!lead) return;
 
@@ -273,7 +305,7 @@ export class WebhookRepository {
       try {
         const resp = await fetch(url, {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: outboundHeaders(provider),
           body: JSON.stringify(body),
         });
         if (!resp.ok) {
@@ -302,10 +334,14 @@ export class WebhookRepository {
         event: 'screening.completed',
         callId: ctx.callId,
         campaignId: ctx.campaignId,
-        lead: { id: lead.id, name: lead.name, phone: lead.phone, email: lead.email },
+        lead: { id: lead.id, name: lead.name, phone: lead.phone, email: lead.email, metadata: lead.metadata },
         status: ctx.status,
         outcome: ctx.outcome,
         extractedVariables: ctx.extractedVariables,
+        queueStatus: ctx.queueStatus ?? null,
+        attemptCount: ctx.attemptCount ?? null,
+        maxAttempts: ctx.maxAttempts ?? null,
+        nextAttemptAt: ctx.nextAttemptAt ?? null,
       }
     );
 
@@ -363,7 +399,7 @@ export class WebhookRepository {
 
       const resp = await fetch(targetUrl, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: outboundHeaders(existing.provider),
         body: JSON.stringify(existing.payload || {}),
       });
       if (!resp.ok) {
@@ -513,18 +549,36 @@ export class WebhookRepository {
     const normalizeDigits = (phone?: string | null) => (phone || '').replace(/\D/g, '').slice(-10);
     const callerDigits = normalizeDigits(payload.user_phone_number);
 
-    const [defaultAgent, allLeads, phoneNumbers] = await Promise.all([
+    // Check existing call by interaction_id OR attempt_id for idempotent upsert
+    const existingCall = await prisma.call.findFirst({
+      where: {
+        OR: [
+          { externalCallId: dedupKey },
+          ...(attemptId && attemptId !== dedupKey ? [{ externalCallId: attemptId }] : []),
+        ],
+      },
+    });
+
+    const [defaultAgent, phoneNumbers] = await Promise.all([
       prisma.agent.findFirst(),
-      prisma.lead.findMany(),
       prisma.phoneNumber.findMany(),
     ]);
 
-    // Match existing lead by phone number or user_identifier / user_name
+    // Match the lead: the call we dialled first, then explicit ids, then phone, then (last resort) name.
+    const findLeadById = async (id: unknown) =>
+      id ? (await prisma.lead.findUnique({ where: { id: String(id) } })) || undefined : undefined;
     let matchedLead =
-      (callerDigits ? allLeads.find(l => normalizeDigits(l.phone) === callerDigits) : undefined) ||
-      (payload.user_identifier ? allLeads.find(l => l.id === payload.user_identifier) : undefined) ||
-      (mergedVars.user_name
-        ? allLeads.find(l => l.name.trim().toLowerCase() === String(mergedVars.user_name).trim().toLowerCase())
+      (await findLeadById(existingCall?.leadId)) ||
+      (await findLeadById(payload.metadata?.lead_id)) ||
+      (await findLeadById(payload.user_identifier)) ||
+      (callerDigits
+        ? (await prisma.lead.findMany({ where: { phone: { endsWith: callerDigits } } }))
+            .find(l => normalizeDigits(l.phone) === callerDigits)
+        : undefined) ||
+      (!callerDigits && mergedVars.user_name
+        ? (await prisma.lead.findFirst({
+            where: { name: { equals: String(mergedVars.user_name).trim(), mode: 'insensitive' } },
+          })) || undefined
         : undefined);
 
     if (!matchedLead) {
@@ -557,16 +611,6 @@ export class WebhookRepository {
       const cmp = await prisma.campaign.findUnique({ where: { id: String(payload.campaign_id) } });
       if (cmp) resolvedCampaignId = cmp.id;
     }
-
-    // Check existing call by interaction_id OR attempt_id for idempotent upsert
-    const existingCall = await prisma.call.findFirst({
-      where: {
-        OR: [
-          { externalCallId: dedupKey },
-          ...(attemptId && attemptId !== dedupKey ? [{ externalCallId: attemptId }] : []),
-        ],
-      },
-    });
 
     const callId = existingCall?.id || `call_${Date.now()}_${Math.floor(Math.random() * 1000)}`;
     const agentId = existingCall?.agentId || defaultAgent?.id || 'ag_sarvam_prod_01';
@@ -660,6 +704,42 @@ export class WebhookRepository {
     console.log(
       `[Sarvam Call-End Webhook] Upserted ${direction} call ${savedCall.id} (dedupKey=${dedupKey}, status=${status}, outcome=${outcome}, duration=${durationSeconds}s)`
     );
+
+    // Queue, opt-out and portal sync run once per call: a redelivered event must not count a second attempt.
+    if (!existingEvt) {
+      const campaignId = savedCall.campaignId;
+      const queueInfo = campaignId
+        ? await this.updateQueueAfterCall(prisma, {
+            campaignId,
+            leadId: savedCall.leadId,
+            isCompleted: status === 'completed' && outcome !== 'unreachable',
+            outcome: connectivityStatus === 'busy' ? 'busy' : outcome,
+            extracted: mergedVars,
+            receivedAt,
+          })
+        : null;
+
+      if (mergedVars.do_not_call === true || mergedVars.opt_out === true) {
+        await prisma.lead.update({
+          where: { id: savedCall.leadId },
+          data: { doNotCall: true, dncReason: 'Candidate opted out during AI screening call', dncUpdatedAt: receivedAt },
+        });
+        await prisma.campaignLead.updateMany({
+          where: { leadId: savedCall.leadId },
+          data: { status: 'dnc_blocked', nextAttemptAt: null },
+        });
+      }
+
+      await this.dispatchPostCallWebhooks({
+        callId: savedCall.id,
+        leadId: savedCall.leadId,
+        campaignId,
+        status,
+        outcome,
+        extractedVariables: mergedVars,
+        ...(queueInfo || {}),
+      });
+    }
 
     return {
       callId: savedCall.id,

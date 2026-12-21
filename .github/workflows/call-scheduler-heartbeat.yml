@@ -2,8 +2,8 @@ name: Autonomous Call Scheduler Heartbeat
 
 on:
   schedule:
-    # Runs every 5 minutes from 04:30 to 15:30 UTC (10:00 AM to 9:00 PM IST), Monday to Saturday (TRAI calling window)
-    - cron: '*/5 4-15 * * 1-6'
+    # Runs every 5 minutes, 04:00-11:55 UTC (9:30 AM-5:25 PM IST), Monday to Friday. The app enforces the exact 10 AM-5 PM window.
+    - cron: '*/5 4-11 * * 1-5'
   workflow_dispatch:
     inputs:
       dry_run:

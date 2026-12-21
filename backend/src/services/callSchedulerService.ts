@@ -36,7 +36,7 @@ export interface CallingWindowInfo {
 }
 
 export interface RetryPolicyConfig {
-  presetName: 'standard' | 'aggressive' | 'gentle' | 'custom';
+  presetName: 'standard' | 'aggressive' | 'gentle' | 'weekday_office' | 'custom';
   maxAttempts: number;
   tier2DelayHours: number;
   tier3DelayHours: number;
@@ -49,6 +49,12 @@ export interface RetryPolicyConfig {
   windowStartHour: number;
   windowEndHour: number;
   blockSundays: boolean;
+  blockSaturdays?: boolean;
+}
+
+// IST day of week (0 = Sunday) is blocked for calling under this policy.
+function isBlockedDay(day: number, policy: Pick<RetryPolicyConfig, 'blockSundays' | 'blockSaturdays'>): boolean {
+  return (policy.blockSundays && day === 0) || (!!policy.blockSaturdays && day === 6);
 }
 
 export const CADENCE_PRESETS: Record<string, RetryPolicyConfig> = {
@@ -96,6 +102,24 @@ export const CADENCE_PRESETS: Record<string, RetryPolicyConfig> = {
     windowStartHour: 10.5,
     windowEndHour: 20.0, // 8:00 PM IST
     blockSundays: true,
+  },
+  // FluidJobs verification calls: Mon-Fri 10 AM - 5 PM IST, 4 attempts
+  // (2nd ~2h later, 3rd next working day, 4th the working day after).
+  weekday_office: {
+    presetName: 'weekday_office',
+    maxAttempts: 4,
+    tier2DelayHours: 2,
+    tier3DelayHours: 24,
+    busyOffsetMinutes: 15,
+    carrierErrorOffsetMinutes: 15,
+    maxCallsPer24Hours: 2,
+    postponeHoursOnFatigue: 18,
+    enableJitter: true,
+    maxJitterMinutes: 10,
+    windowStartHour: 10.0,
+    windowEndHour: 17.0,
+    blockSundays: true,
+    blockSaturdays: true,
   },
 };
 
@@ -205,17 +229,18 @@ export class CallSchedulerService {
     const windowStartHour = this.policy.windowStartHour;
     const windowEndHour = this.policy.windowEndHour;
 
-    // Sunday restriction
-    const isSunday = this.policy.blockSundays && utcDay === 0;
+    // Blocked-day restriction (Sunday, and Saturday when the policy says so)
+    const isBlocked = isBlockedDay(utcDay, this.policy);
     const isWithinHours = currentTimeFraction >= windowStartHour && currentTimeFraction < windowEndHour;
-    const isOpen = !isSunday && isWithinHours;
+    const isOpen = !isBlocked && isWithinHours;
 
     // Calculate next window opening time in UTC
     let nextStartIST = new Date(istDate);
-    if (currentTimeFraction >= windowEndHour || isSunday) {
-      // Advance to tomorrow (or Monday if Sunday)
-      const daysToAdd = isSunday ? 1 : (this.policy.blockSundays && utcDay === 6 ? 2 : 1);
-      nextStartIST.setUTCDate(nextStartIST.getUTCDate() + daysToAdd);
+    if (currentTimeFraction >= windowEndHour || isBlocked) {
+      nextStartIST.setUTCDate(nextStartIST.getUTCDate() + 1);
+    }
+    while (isBlockedDay(nextStartIST.getUTCDay(), this.policy)) {
+      nextStartIST.setUTCDate(nextStartIST.getUTCDate() + 1);
     }
     nextStartIST.setUTCHours(Math.floor(windowStartHour), Math.round((windowStartHour % 1) * 60), 0, 0);
     // Convert back from IST representation to real UTC Date
@@ -230,7 +255,7 @@ export class CallSchedulerService {
       currentISTMinute,
       dayOfWeek,
       nextWindowStart: nextWindowStartUTC.toISOString(),
-      windowRules: `Calling Window: ${formatHourFraction(windowStartHour)} - ${formatHourFraction(windowEndHour)} IST (${this.policy.blockSundays ? 'Mon-Sat' : 'Mon-Sun'}) [Preset: ${this.policy.presetName}]`,
+      windowRules: `Calling Window: ${formatHourFraction(windowStartHour)} - ${formatHourFraction(windowEndHour)} IST (${this.policy.blockSaturdays ? 'Mon-Fri' : this.policy.blockSundays ? 'Mon-Sat' : 'Mon-Sun'}) [Preset: ${this.policy.presetName}]`,
     };
   }
 
@@ -278,7 +303,6 @@ export class CallSchedulerService {
     const istOffsetMs = 5.5 * 60 * 60 * 1000;
     let targetIST = new Date(target.getTime() + istOffsetMs);
 
-    let day = targetIST.getUTCDay();
     let hour = targetIST.getUTCHours();
     let minute = targetIST.getUTCMinutes();
     let timeFrac = hour + minute / 60;
@@ -291,17 +315,18 @@ export class CallSchedulerService {
       const jitterMin = policy.enableJitter ? 5 + Math.floor(Math.random() * 20) : 0;
       targetIST.setUTCHours(windowStartH, windowStartM + jitterMin, 0, 0);
     }
-    // If target is at or after windowEndHour IST, snap to next valid business day at window start
+    // If target is at or after windowEndHour IST, snap to the next day at window start
     else if (timeFrac >= policy.windowEndHour) {
-      const daysToAdd = policy.blockSundays && day === 6 ? 2 : 1; // Skip Sunday if Saturday night
-      targetIST.setUTCDate(targetIST.getUTCDate() + daysToAdd);
+      targetIST.setUTCDate(targetIST.getUTCDate() + 1);
       const jitterMin = policy.enableJitter ? 15 + Math.floor(Math.random() * 25) : 0;
       targetIST.setUTCHours(windowStartH, windowStartM + jitterMin, 0, 0);
     }
 
-    // If day is Sunday, push to Monday
-    if (policy.blockSundays && targetIST.getUTCDay() === 0) {
-      targetIST.setUTCDate(targetIST.getUTCDate() + 1);
+    // If that day is blocked (Sunday, or Saturday when set), push to the next open day
+    if (isBlockedDay(targetIST.getUTCDay(), policy)) {
+      while (isBlockedDay(targetIST.getUTCDay(), policy)) {
+        targetIST.setUTCDate(targetIST.getUTCDate() + 1);
+      }
       const jitterMin = policy.enableJitter ? 20 : 0;
       targetIST.setUTCHours(windowStartH, windowStartM + jitterMin, 0, 0);
     }
@@ -505,8 +530,7 @@ export class CallSchedulerService {
               nextStart = new Date(nextStart.getTime() + 24 * 3600000);
               nextEnd = new Date(nextEnd.getTime() + 24 * 3600000);
             }
-            const nextStartIST = new Date(nextStart.getTime() + 5.5 * 3600000);
-            if (this.policy.blockSundays && nextStartIST.getUTCDay() === 0) {
+            while (isBlockedDay(new Date(nextStart.getTime() + 5.5 * 3600000).getUTCDay(), this.policy)) {
               nextStart = new Date(nextStart.getTime() + 24 * 3600000);
               nextEnd = new Date(nextEnd.getTime() + 24 * 3600000);
             }
