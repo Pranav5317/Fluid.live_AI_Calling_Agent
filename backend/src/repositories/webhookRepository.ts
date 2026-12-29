@@ -300,6 +300,10 @@ export class WebhookRepository {
   private async dispatchPostCallWebhooks(ctx: PostCallContext) {
     const lead = await prisma.lead.findUnique({ where: { id: ctx.leadId } });
     if (!lead) return;
+    const call = await prisma.call.findUnique({
+      where: { id: ctx.callId },
+      select: { startedAt: true, durationSeconds: true, transcript: true },
+    });
 
     const dispatch = async (provider: string, url: string | undefined, eventType: string, body: Record<string, any>) => {
       if (!url) return;
@@ -339,6 +343,9 @@ export class WebhookRepository {
         status: ctx.status,
         outcome: ctx.outcome,
         extractedVariables: ctx.extractedVariables,
+        startedAt: call?.startedAt ?? null,
+        durationSeconds: call?.durationSeconds ?? null,
+        transcript: call?.transcript ?? [],
         queueStatus: ctx.queueStatus ?? null,
         attemptCount: ctx.attemptCount ?? null,
         maxAttempts: ctx.maxAttempts ?? null,
