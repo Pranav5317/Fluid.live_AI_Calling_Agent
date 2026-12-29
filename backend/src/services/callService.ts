@@ -326,12 +326,12 @@ export class ServerCallService {
       return null;
     }
 
-    // 3. Automatically archive to Cloudflare R2 in background
+    // 3. Automatically archive to Cloudflare R2. Waits for the upload: a serverless host may stop as soon as we return.
     if (audioData && r2StorageService.isConfigured()) {
-      r2StorageService.uploadCallAudio(call.id, audioData.buffer, audioData.contentType)
-        .then(uploadResult => {
+      await r2StorageService.uploadCallAudio(call.id, audioData.buffer, audioData.contentType)
+        .then(async uploadResult => {
           if (uploadResult) {
-            prisma.call.update({
+            await prisma.call.update({
               where: { id: call.id },
               data: {
                 extractedVariables: {
