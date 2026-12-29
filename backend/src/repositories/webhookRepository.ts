@@ -44,7 +44,8 @@ export class WebhookRepository {
     });
     if (!cmpLead) return null;
 
-    const maxAttempts = callSchedulerService.getPolicy().maxAttempts;
+    // A freshly started server still has the default policy (3 attempts, Mon-Sat), so read the saved one first.
+    const { maxAttempts } = await callSchedulerService.loadPolicyFromDb();
     // The scheduler already counted this attempt when it dialled (status 'calling').
     const attemptCount = cmpLead.status === 'calling' ? cmpLead.attemptCount : cmpLead.attemptCount + 1;
     const requestedCallback = p.extracted?.callback_time;
