@@ -1,5 +1,8 @@
 const BASE_URL = '/api';
 
+/** Sent on window when the server says we aren't logged in (any more). */
+export const LOGIN_REQUIRED = 'login-required';
+
 export async function apiFetch<T>(endpoint: string, options: RequestInit = {}): Promise<T> {
   const url = `${BASE_URL}${endpoint.startsWith('/') ? endpoint : `/${endpoint}`}`;
   const headers = {
@@ -9,6 +12,7 @@ export async function apiFetch<T>(endpoint: string, options: RequestInit = {}): 
 
   try {
     const response = await fetch(url, { ...options, headers });
+    if (response.status === 401) window.dispatchEvent(new Event(LOGIN_REQUIRED));
     const text = await response.text();
 
     let json: any = {};

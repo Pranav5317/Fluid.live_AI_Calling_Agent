@@ -2700,6 +2700,9 @@ function formatHourFraction(hourFrac) {
   const h12 = wholeHours % 12 === 0 ? 12 : wholeHours % 12;
   return `${h12}:${String(mins).padStart(2, "0")} ${period}`;
 }
+function isBlockedDay(day, policy) {
+  return policy.blockSundays && day === 0 || !!policy.blockSaturdays && day === 6;
+}
 var CADENCE_PRESETS = {
   standard: {
     presetName: "standard",
@@ -2748,6 +2751,24 @@ var CADENCE_PRESETS = {
     windowEndHour: 20,
     // 8:00 PM IST
     blockSundays: true
+  },
+  // FluidJobs verification calls: Mon-Fri 10 AM - 5 PM IST, 4 attempts
+  // (2nd ~2h later, 3rd next working day, 4th the working day after).
+  weekday_office: {
+    presetName: "weekday_office",
+    maxAttempts: 4,
+    tier2DelayHours: 2,
+    tier3DelayHours: 24,
+    busyOffsetMinutes: 15,
+    carrierErrorOffsetMinutes: 15,
+    maxCallsPer24Hours: 2,
+    postponeHoursOnFatigue: 18,
+    enableJitter: true,
+    maxJitterMinutes: 10,
+    windowStartHour: 10,
+    windowEndHour: 17,
+    blockSundays: true,
+    blockSaturdays: true
   }
 };
 var CallSchedulerService = class {
@@ -2841,13 +2862,15 @@ var CallSchedulerService = class {
     const currentTimeFraction = currentISTHour + currentISTMinute / 60;
     const windowStartHour = this.policy.windowStartHour;
     const windowEndHour = this.policy.windowEndHour;
-    const isSunday = this.policy.blockSundays && utcDay === 0;
+    const isBlocked = isBlockedDay(utcDay, this.policy);
     const isWithinHours = currentTimeFraction >= windowStartHour && currentTimeFraction < windowEndHour;
-    const isOpen = !isSunday && isWithinHours;
+    const isOpen = !isBlocked && isWithinHours;
     let nextStartIST = new Date(istDate);
-    if (currentTimeFraction >= windowEndHour || isSunday) {
-      const daysToAdd = isSunday ? 1 : this.policy.blockSundays && utcDay === 6 ? 2 : 1;
-      nextStartIST.setUTCDate(nextStartIST.getUTCDate() + daysToAdd);
+    if (currentTimeFraction >= windowEndHour || isBlocked) {
+      nextStartIST.setUTCDate(nextStartIST.getUTCDate() + 1);
+    }
+    while (isBlockedDay(nextStartIST.getUTCDay(), this.policy)) {
+      nextStartIST.setUTCDate(nextStartIST.getUTCDate() + 1);
     }
     nextStartIST.setUTCHours(Math.floor(windowStartHour), Math.round(windowStartHour % 1 * 60), 0, 0);
     const nextWindowStartUTC = new Date(nextStartIST.getTime() - istOffsetMs);
@@ -2859,7 +2882,7 @@ var CallSchedulerService = class {
       currentISTMinute,
       dayOfWeek,
       nextWindowStart: nextWindowStartUTC.toISOString(),
-      windowRules: `Calling Window: ${formatHourFraction(windowStartHour)} - ${formatHourFraction(windowEndHour)} IST (${this.policy.blockSundays ? "Mon-Sat" : "Mon-Sun"}) [Preset: ${this.policy.presetName}]`
+      windowRules: `Calling Window: ${formatHourFraction(windowStartHour)} - ${formatHourFraction(windowEndHour)} IST (${this.policy.blockSaturdays ? "Mon-Fri" : this.policy.blockSundays ? "Mon-Sat" : "Mon-Sun"}) [Preset: ${this.policy.presetName}]`
     };
   }
   /**
@@ -2893,7 +2916,6 @@ var CallSchedulerService = class {
     const policy = { ...this.policy, ...policyOverride };
     const istOffsetMs = 5.5 * 60 * 60 * 1e3;
     let targetIST = new Date(target.getTime() + istOffsetMs);
-    let day = targetIST.getUTCDay();
     let hour = targetIST.getUTCHours();
     let minute = targetIST.getUTCMinutes();
     let timeFrac = hour + minute / 60;
@@ -2903,13 +2925,14 @@ var CallSchedulerService = class {
       const jitterMin = policy.enableJitter ? 5 + Math.floor(Math.random() * 20) : 0;
       targetIST.setUTCHours(windowStartH, windowStartM + jitterMin, 0, 0);
     } else if (timeFrac >= policy.windowEndHour) {
-      const daysToAdd = policy.blockSundays && day === 6 ? 2 : 1;
-      targetIST.setUTCDate(targetIST.getUTCDate() + daysToAdd);
+      targetIST.setUTCDate(targetIST.getUTCDate() + 1);
       const jitterMin = policy.enableJitter ? 15 + Math.floor(Math.random() * 25) : 0;
       targetIST.setUTCHours(windowStartH, windowStartM + jitterMin, 0, 0);
     }
-    if (policy.blockSundays && targetIST.getUTCDay() === 0) {
-      targetIST.setUTCDate(targetIST.getUTCDate() + 1);
+    if (isBlockedDay(targetIST.getUTCDay(), policy)) {
+      while (isBlockedDay(targetIST.getUTCDay(), policy)) {
+        targetIST.setUTCDate(targetIST.getUTCDate() + 1);
+      }
       const jitterMin = policy.enableJitter ? 20 : 0;
       targetIST.setUTCHours(windowStartH, windowStartM + jitterMin, 0, 0);
     }
@@ -3087,8 +3110,7 @@ var CallSchedulerService = class {
               nextStart = new Date(nextStart.getTime() + 24 * 36e5);
               nextEnd = new Date(nextEnd.getTime() + 24 * 36e5);
             }
-            const nextStartIST = new Date(nextStart.getTime() + 5.5 * 36e5);
-            if (this.policy.blockSundays && nextStartIST.getUTCDay() === 0) {
+            while (isBlockedDay(new Date(nextStart.getTime() + 5.5 * 36e5).getUTCDay(), this.policy)) {
               nextStart = new Date(nextStart.getTime() + 24 * 36e5);
               nextEnd = new Date(nextEnd.getTime() + 24 * 36e5);
             }
@@ -3908,23 +3930,6 @@ campaignRoutes.get("/scheduler/status", async (req, res) => {
     res.status(500).json({ success: false, error: err?.message, timestamp: (/* @__PURE__ */ new Date()).toISOString() });
   }
 });
-var tickAuthMiddleware = (req, res, next) => {
-  const cronSecret = process.env.CRON_SECRET;
-  if (!cronSecret) return next();
-  const authHeader = req.headers.authorization;
-  const customHeader = req.headers["x-cron-secret"];
-  const querySecret = req.query?.secret;
-  const providedSecret = authHeader?.startsWith("Bearer ") ? authHeader.slice(7).trim() : customHeader || querySecret || authHeader;
-  if (providedSecret === cronSecret) return next();
-  const host = req.headers.host;
-  const referer = req.headers.referer;
-  if (referer && host && referer.includes(host)) return next();
-  return res.status(401).json({
-    success: false,
-    error: "Unauthorized: Invalid or missing CRON_SECRET. Pass Authorization: Bearer <CRON_SECRET> or ?secret=<CRON_SECRET>",
-    timestamp: (/* @__PURE__ */ new Date()).toISOString()
-  });
-};
 var handleSchedulerTick = async (req, res) => {
   try {
     const options = {
@@ -3938,8 +3943,8 @@ var handleSchedulerTick = async (req, res) => {
     res.status(500).json({ success: false, error: err?.message, timestamp: (/* @__PURE__ */ new Date()).toISOString() });
   }
 };
-campaignRoutes.post("/scheduler/tick", tickAuthMiddleware, handleSchedulerTick);
-campaignRoutes.get("/scheduler/tick", tickAuthMiddleware, handleSchedulerTick);
+campaignRoutes.post("/scheduler/tick", handleSchedulerTick);
+campaignRoutes.get("/scheduler/tick", handleSchedulerTick);
 campaignRoutes.get("/cadence/policy", async (req, res) => {
   try {
     const policy = await callSchedulerService.loadPolicyFromDb();
@@ -4223,6 +4228,11 @@ var R2StorageService = class {
 var r2StorageService = new R2StorageService();
 
 // backend/src/services/callService.ts
+function sarvamWebhookUrl() {
+  const url = new URL(process.env.SARVAM_WEBHOOK_URL || "https://fluid-live-calling-agent.vercel.app/api/webhooks/sarvam");
+  if (process.env.SARVAM_WEBHOOK_SECRET) url.searchParams.set("secret", process.env.SARVAM_WEBHOOK_SECRET);
+  return url.toString();
+}
 var ServerCallService = class {
   async getCalls(options = {}) {
     const calls = await callRepository.getCalls(options);
@@ -4318,7 +4328,7 @@ var ServerCallService = class {
       outroMessage: config.closingBehavior || config.outroMessage,
       systemPrompt: config.systemPrompt,
       agentVariables,
-      webhookUrl: process.env.SARVAM_WEBHOOK_URL || "https://fluid-live-calling-agent.vercel.app/api/webhooks/sarvam"
+      webhookUrl: sarvamWebhookUrl()
     });
     return await callRepository.createCall({
       externalCallId: result.providerCallId,
@@ -4477,9 +4487,9 @@ var ServerCallService = class {
       return null;
     }
     if (audioData && r2StorageService.isConfigured()) {
-      r2StorageService.uploadCallAudio(call.id, audioData.buffer, audioData.contentType).then((uploadResult) => {
+      await r2StorageService.uploadCallAudio(call.id, audioData.buffer, audioData.contentType).then(async (uploadResult) => {
         if (uploadResult) {
-          prisma_default.call.update({
+          await prisma_default.call.update({
             where: { id: call.id },
             data: {
               extractedVariables: {
@@ -5579,7 +5589,50 @@ import { Router as Router9 } from "express";
 import { waitUntil } from "@vercel/functions";
 
 // backend/src/repositories/webhookRepository.ts
+function outboundHeaders(provider) {
+  const headers = { "Content-Type": "application/json" };
+  if (provider === "ats_outbound" && process.env.ATS_WEBHOOK_SECRET) {
+    headers["x-webhook-secret"] = process.env.ATS_WEBHOOK_SECRET;
+  }
+  return headers;
+}
 var WebhookRepository = class {
+  /**
+   * Moves a lead's campaign queue entry on after a call ends: completed, callback,
+   * retry (snapped into the calling window) or exhausted. Shared by both Sarvam receivers.
+   */
+  async updateQueueAfterCall(db, p) {
+    const cmpLead = await db.campaignLead.findUnique({
+      where: { campaignId_leadId: { campaignId: p.campaignId, leadId: p.leadId } }
+    });
+    if (!cmpLead) return null;
+    const { maxAttempts } = await callSchedulerService.loadPolicyFromDb();
+    const attemptCount = cmpLead.status === "calling" ? cmpLead.attemptCount : cmpLead.attemptCount + 1;
+    const requestedCallback = p.extracted?.callback_time;
+    let nextStatus = p.isCompleted ? "completed" : "retry_scheduled";
+    let nextAttemptAt = null;
+    if (requestedCallback && !isNaN(new Date(requestedCallback).getTime())) {
+      nextStatus = "callback";
+      nextAttemptAt = callSchedulerService.snapToCallingWindow(new Date(requestedCallback));
+    } else if (!p.isCompleted) {
+      if (attemptCount >= maxAttempts) {
+        nextStatus = "exhausted";
+      } else {
+        nextAttemptAt = callSchedulerService.calculateNextAttempt(attemptCount, p.outcome);
+      }
+    }
+    await db.campaignLead.update({
+      where: { id: cmpLead.id },
+      data: {
+        status: nextStatus,
+        attemptCount,
+        lastAttemptAt: p.receivedAt,
+        nextAttemptAt,
+        ...p.isCompleted ? { completedAt: p.receivedAt } : {}
+      }
+    });
+    return { queueStatus: nextStatus, attemptCount, maxAttempts, nextAttemptAt: nextAttemptAt?.toISOString() ?? null };
+  }
   async getWebhookEvents() {
     const list = await prisma_default.webhookEvent.findMany({
       orderBy: { receivedAt: "desc" }
@@ -5635,6 +5688,7 @@ var WebhookRepository = class {
         }
       });
       let sideEffectContext = null;
+      let queueInfo = null;
       const extracted = norm.extractedVariables || {};
       if (norm.externalCallId && norm.canonicalStatus !== "unknown") {
         const firstAgent = await tx.agent.findFirst();
@@ -5717,37 +5771,14 @@ var WebhookRepository = class {
               minutesUsed: { increment: Number(((norm.durationSeconds || 0) / 60).toFixed(2)) }
             }
           });
-          const cmpLead = await tx.campaignLead.findUnique({
-            where: { campaignId_leadId: { campaignId, leadId: existingCall.leadId } }
+          queueInfo = await this.updateQueueAfterCall(tx, {
+            campaignId,
+            leadId: existingCall.leadId,
+            isCompleted: norm.canonicalStatus === "completed" && norm.outcome !== "unreachable",
+            outcome: norm.outcome || "unreachable",
+            extracted,
+            receivedAt
           });
-          if (cmpLead) {
-            const newAttemptCount = cmpLead.attemptCount + 1;
-            const isCompleted = norm.canonicalStatus === "completed" && norm.outcome !== "unreachable";
-            const requestedCallback = norm.extractedVariables?.callback_time;
-            let nextStatus = isCompleted ? "completed" : "retry_scheduled";
-            let nextAttemptAt = null;
-            if (requestedCallback) {
-              nextStatus = "callback";
-              nextAttemptAt = callSchedulerService.snapToCallingWindow(new Date(requestedCallback));
-            } else if (!isCompleted) {
-              if (newAttemptCount >= callSchedulerService.getPolicy().maxAttempts) {
-                nextStatus = "exhausted";
-                nextAttemptAt = null;
-              } else {
-                nextAttemptAt = callSchedulerService.calculateNextAttempt(newAttemptCount, norm.outcome || "unreachable");
-              }
-            }
-            await tx.campaignLead.update({
-              where: { id: cmpLead.id },
-              data: {
-                status: nextStatus,
-                attemptCount: newAttemptCount,
-                lastAttemptAt: receivedAt,
-                nextAttemptAt,
-                ...isCompleted ? { completedAt: receivedAt } : {}
-              }
-            });
-          }
         }
         if (existingCall) {
           sideEffectContext = {
@@ -5756,7 +5787,8 @@ var WebhookRepository = class {
             campaignId,
             status: norm.canonicalStatus,
             outcome: norm.outcome,
-            extractedVariables: extracted
+            extractedVariables: extracted,
+            ...queueInfo || {}
           };
           if (extracted.do_not_call === true || extracted.opt_out === true) {
             await tx.lead.update({
@@ -5792,12 +5824,16 @@ var WebhookRepository = class {
   async dispatchPostCallWebhooks(ctx) {
     const lead = await prisma_default.lead.findUnique({ where: { id: ctx.leadId } });
     if (!lead) return;
+    const call = await prisma_default.call.findUnique({
+      where: { id: ctx.callId },
+      select: { startedAt: true, durationSeconds: true, transcript: true }
+    });
     const dispatch = async (provider, url, eventType, body) => {
       if (!url) return;
       try {
         const resp = await fetch(url, {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          headers: outboundHeaders(provider),
           body: JSON.stringify(body)
         });
         if (!resp.ok) {
@@ -5825,10 +5861,17 @@ var WebhookRepository = class {
         event: "screening.completed",
         callId: ctx.callId,
         campaignId: ctx.campaignId,
-        lead: { id: lead.id, name: lead.name, phone: lead.phone, email: lead.email },
+        lead: { id: lead.id, name: lead.name, phone: lead.phone, email: lead.email, metadata: lead.metadata },
         status: ctx.status,
         outcome: ctx.outcome,
-        extractedVariables: ctx.extractedVariables
+        extractedVariables: ctx.extractedVariables,
+        startedAt: call?.startedAt ?? null,
+        durationSeconds: call?.durationSeconds ?? null,
+        transcript: call?.transcript ?? [],
+        queueStatus: ctx.queueStatus ?? null,
+        attemptCount: ctx.attemptCount ?? null,
+        maxAttempts: ctx.maxAttempts ?? null,
+        nextAttemptAt: ctx.nextAttemptAt ?? null
       }
     );
     if (ctx.outcome === "unreachable" || ctx.status === "busy" || ctx.status === "no_answer") {
@@ -5881,7 +5924,7 @@ var WebhookRepository = class {
       }
       const resp = await fetch(targetUrl, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: outboundHeaders(existing.provider),
         body: JSON.stringify(existing.payload || {})
       });
       if (!resp.ok) {
@@ -5977,12 +6020,22 @@ var WebhookRepository = class {
     };
     const normalizeDigits = (phone) => (phone || "").replace(/\D/g, "").slice(-10);
     const callerDigits = normalizeDigits(payload.user_phone_number);
-    const [defaultAgent, allLeads, phoneNumbers] = await Promise.all([
+    const existingCall = await prisma_default.call.findFirst({
+      where: {
+        OR: [
+          { externalCallId: dedupKey },
+          ...attemptId && attemptId !== dedupKey ? [{ externalCallId: attemptId }] : []
+        ]
+      }
+    });
+    const [defaultAgent, phoneNumbers] = await Promise.all([
       prisma_default.agent.findFirst(),
-      prisma_default.lead.findMany(),
       prisma_default.phoneNumber.findMany()
     ]);
-    let matchedLead = (callerDigits ? allLeads.find((l) => normalizeDigits(l.phone) === callerDigits) : void 0) || (payload.user_identifier ? allLeads.find((l) => l.id === payload.user_identifier) : void 0) || (mergedVars.user_name ? allLeads.find((l) => l.name.trim().toLowerCase() === String(mergedVars.user_name).trim().toLowerCase()) : void 0);
+    const findLeadById = async (id) => id ? await prisma_default.lead.findUnique({ where: { id: String(id) } }) || void 0 : void 0;
+    let matchedLead = await findLeadById(existingCall?.leadId) || await findLeadById(payload.metadata?.lead_id) || await findLeadById(payload.user_identifier) || (callerDigits ? (await prisma_default.lead.findMany({ where: { phone: { endsWith: callerDigits } } })).find((l) => normalizeDigits(l.phone) === callerDigits) : void 0) || (!callerDigits && mergedVars.user_name ? await prisma_default.lead.findFirst({
+      where: { name: { equals: String(mergedVars.user_name).trim(), mode: "insensitive" } }
+    }) || void 0 : void 0);
     if (!matchedLead) {
       const leadName = String(mergedVars.user_name || "").trim() || String(payload.user_identifier || "").trim() || String(payload.user_phone_number || "").trim() || (direction === "inbound" ? "Inbound Caller" : "Outbound Contact");
       const leadPhone = String(payload.user_phone_number || "Unknown");
@@ -6004,14 +6057,6 @@ var WebhookRepository = class {
       const cmp = await prisma_default.campaign.findUnique({ where: { id: String(payload.campaign_id) } });
       if (cmp) resolvedCampaignId = cmp.id;
     }
-    const existingCall = await prisma_default.call.findFirst({
-      where: {
-        OR: [
-          { externalCallId: dedupKey },
-          ...attemptId && attemptId !== dedupKey ? [{ externalCallId: attemptId }] : []
-        ]
-      }
-    });
     const callId = existingCall?.id || `call_${Date.now()}_${Math.floor(Math.random() * 1e3)}`;
     const agentId = existingCall?.agentId || defaultAgent?.id || "ag_sarvam_prod_01";
     const agentVersionId = existingCall?.agentVersionId || defaultAgent?.currentVersionId || "agv_sarvam_prod_v1";
@@ -6096,6 +6141,36 @@ var WebhookRepository = class {
     console.log(
       `[Sarvam Call-End Webhook] Upserted ${direction} call ${savedCall.id} (dedupKey=${dedupKey}, status=${status}, outcome=${outcome}, duration=${durationSeconds}s)`
     );
+    if (!existingEvt) {
+      const campaignId = savedCall.campaignId;
+      const queueInfo = campaignId ? await this.updateQueueAfterCall(prisma_default, {
+        campaignId,
+        leadId: savedCall.leadId,
+        isCompleted: status === "completed" && outcome !== "unreachable",
+        outcome: connectivityStatus === "busy" ? "busy" : outcome,
+        extracted: mergedVars,
+        receivedAt
+      }) : null;
+      if (mergedVars.do_not_call === true || mergedVars.opt_out === true) {
+        await prisma_default.lead.update({
+          where: { id: savedCall.leadId },
+          data: { doNotCall: true, dncReason: "Candidate opted out during AI screening call", dncUpdatedAt: receivedAt }
+        });
+        await prisma_default.campaignLead.updateMany({
+          where: { leadId: savedCall.leadId },
+          data: { status: "dnc_blocked", nextAttemptAt: null }
+        });
+      }
+      await this.dispatchPostCallWebhooks({
+        callId: savedCall.id,
+        leadId: savedCall.leadId,
+        campaignId,
+        status,
+        outcome,
+        extractedVariables: mergedVars,
+        ...queueInfo || {}
+      });
+    }
     return {
       callId: savedCall.id,
       direction,
@@ -6116,7 +6191,13 @@ var ServerWebhookService = class {
     return webhookRepository.processSarvamWebhook(payload);
   }
   async processSarvamCallEnd(payload) {
-    return webhookRepository.processSarvamCallEnd(payload);
+    const result = await webhookRepository.processSarvamCallEnd(payload);
+    if (Number(payload.duration) > 0 && r2StorageService.isConfigured()) {
+      await serverCallService.getCallAudio(result.callId).catch(
+        (err) => console.warn("[Sarvam Call-End Webhook] Could not archive the audio yet:", err?.message)
+      );
+    }
+    return result;
   }
   async reprocessEvent(eventId) {
     return webhookRepository.reprocessEvent(eventId);
@@ -6154,17 +6235,6 @@ webhookRoutes.post("/sarvam-call-end", async (req, res) => {
       timestamp: (/* @__PURE__ */ new Date()).toISOString()
     });
   }
-  const expectedSecret = process.env.SARVAM_WEBHOOK_SECRET;
-  if (expectedSecret) {
-    const incomingSecret = req.headers["x-webhook-secret"] || req.headers["x-sarvam-secret"] || req.headers["authorization"];
-    if (!incomingSecret || incomingSecret !== expectedSecret && incomingSecret !== `Bearer ${expectedSecret}`) {
-      return res.status(401).json({
-        success: false,
-        error: "Unauthorized: Webhook secret mismatch",
-        timestamp: (/* @__PURE__ */ new Date()).toISOString()
-      });
-    }
-  }
   const payload = req.body;
   if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
     return res.status(400).json({
@@ -6201,17 +6271,6 @@ webhookRoutes.post("/sarvam-call-end", async (req, res) => {
 });
 webhookRoutes.post("/sarvam", async (req, res) => {
   try {
-    const expectedSecret = process.env.SARVAM_WEBHOOK_SECRET;
-    if (expectedSecret) {
-      const incomingSecret = req.headers["x-webhook-secret"] || req.headers["x-sarvam-secret"] || req.headers["authorization"];
-      if (!incomingSecret || incomingSecret !== expectedSecret && incomingSecret !== `Bearer ${expectedSecret}`) {
-        return res.status(401).json({
-          success: false,
-          error: "Unauthorized: Webhook authentication secret mismatch",
-          timestamp: (/* @__PURE__ */ new Date()).toISOString()
-        });
-      }
-    }
     const result = await serverWebhookService.processSarvamWebhook(req.body);
     res.status(200).json({
       success: true,
@@ -6377,6 +6436,7 @@ sarvamRoutes.post("/connect", async (req, res) => {
 
 // backend/src/routes/integrationRoutes.ts
 import { Router as Router12 } from "express";
+import { waitUntil as waitUntil2 } from "@vercel/functions";
 var integrationRoutes = Router12();
 var SLOT_PRESET_MAP = {
   evening_6_8: { startTime: "18:00", endTime: "20:00", label: "Between 6:00 PM \u2013 8:00 PM" },
@@ -6420,7 +6480,13 @@ function buildIntervalMetadata(dateKey, startTime, endTime, label) {
 }
 function verifyIntegrationApiKey(req, res, next) {
   const expected = process.env.INTEGRATION_API_KEY;
-  if (!expected) return next();
+  if (!expected) {
+    return res.status(503).json({
+      success: false,
+      error: "INTEGRATION_API_KEY is not configured on the calling agent.",
+      timestamp: (/* @__PURE__ */ new Date()).toISOString()
+    });
+  }
   const provided = req.headers["x-api-key"] || req.headers["authorization"]?.replace(/^Bearer\s+/i, "");
   if (!provided || provided !== expected) {
     return res.status(401).json({
@@ -6506,8 +6572,11 @@ integrationRoutes.post("/ats/leads", verifyIntegrationApiKey, async (req, res) =
       preferredDate,
       startTime,
       endTime,
-      campaignId
+      candidate_id,
+      job_id,
+      reason
     } = req.body || {};
+    const campaignId = req.body?.campaignId || process.env.FLUIDJOBS_CAMPAIGN_ID || void 0;
     if (!name || !phone) {
       return res.status(400).json({
         success: false,
@@ -6525,7 +6594,10 @@ integrationRoutes.post("/ats/leads", verifyIntegrationApiKey, async (req, res) =
       workMode: portal_work_mode || "",
       portal_work_mode: portal_work_mode || "",
       company: company || "",
-      source: "ats_webhook"
+      source: "ats_webhook",
+      ...candidate_id ? { fluidjobs_candidate_id: String(candidate_id) } : {},
+      ...job_id ? { fluidjobs_job_id: String(job_id) } : {},
+      ...reason ? { last_sync_reason: String(reason) } : {}
     };
     const dateKey = preferredDate || getTodayIstDate();
     if (preferredSlotPreset) {
@@ -6559,12 +6631,33 @@ integrationRoutes.post("/ats/leads", verifyIntegrationApiKey, async (req, res) =
         phone: String(phone).trim(),
         email: email ? String(email).trim() : void 0,
         metadata: baseMeta
-      },
-      campaignId
+      }
     );
+    let queued = false;
+    if (campaignId && !existing?.doNotCall) {
+      const entry = await prisma_default.campaignLead.findUnique({
+        where: { campaignId_leadId: { campaignId, leadId: lead.id } }
+      });
+      if (!entry) {
+        await leadRepository.enrollLeadInCampaign(lead.id, campaignId);
+        queued = true;
+      } else if (!["calling", "queued", "untouched", "dnc_blocked"].includes(entry.status)) {
+        await prisma_default.campaignLead.update({
+          where: { id: entry.id },
+          data: { status: "queued", attemptCount: 0, nextAttemptAt: null, completedAt: null }
+        });
+        queued = true;
+      }
+    }
+    if (queued) {
+      const tick = callSchedulerService.runSchedulerTick({ leadId: lead.id }).catch(
+        (err) => console.warn("[ATS intake] Immediate dispatch failed:", err?.message)
+      );
+      if (process.env.VERCEL) waitUntil2(tick);
+    }
     res.status(existing ? 200 : 201).json({
       success: true,
-      data: { lead, updatedExisting: Boolean(existing) },
+      data: { lead, updatedExisting: Boolean(existing), queued },
       timestamp: (/* @__PURE__ */ new Date()).toISOString()
     });
   } catch (err) {
@@ -6671,6 +6764,83 @@ integrationRoutes.post("/calendar/book", verifyIntegrationApiKey, async (req, re
   }
 });
 
+// backend/src/middleware/requireLogin.ts
+import crypto2 from "crypto";
+import { promisify } from "util";
+import { Router as Router13 } from "express";
+var COOKIE = "fluid_session";
+var SESSION_SECONDS = 12 * 60 * 60;
+var MIN_PASSWORD = 12;
+var scrypt = promisify(crypto2.scrypt);
+var deriveKey = (password) => scrypt(password, "fluid-live-agent-login", 32);
+var cached = null;
+async function sessionKey() {
+  const password = process.env.APP_PASSWORD || "";
+  if (password.length < MIN_PASSWORD) return null;
+  if (cached?.password !== password) cached = { password, key: await deriveKey(password) };
+  return cached.key;
+}
+var sign = (expires, key) => `${expires}.${crypto2.createHmac("sha256", key).update(String(expires)).digest("base64url")}`;
+var same = (a, b) => {
+  const hash = (s) => crypto2.createHash("sha256").update(s).digest();
+  return crypto2.timingSafeEqual(hash(a), hash(b));
+};
+async function isLoggedIn(req) {
+  const token = req.headers.cookie?.match(new RegExp(`(?:^|;\\s*)${COOKIE}=([^;]+)`))?.[1];
+  const key = await sessionKey();
+  if (!token || !key) return false;
+  const expires = Number(token.split(".")[0]);
+  return expires > Date.now() && same(token, sign(expires, key));
+}
+var MACHINES = [
+  { method: /^POST$/, path: /^\/api\/webhooks\/sarvam(-call-end)?$/, secret: "SARVAM_WEBHOOK_SECRET", headers: ["x-webhook-secret", "x-sarvam-secret"], inUrl: true },
+  { method: /^(GET|POST)$/, path: /^\/api\/campaigns\/scheduler\/tick$/, secret: "CRON_SECRET", headers: ["x-cron-secret"], inUrl: true },
+  { method: /^POST$/, path: /^\/api\/integrations\/(ats\/leads|callback-slot|calendar\/book)$/, secret: "INTEGRATION_API_KEY", headers: ["x-api-key"] },
+  { method: /^GET$/, path: /^\/api\/calls\/[^/]+\/audio$/, secret: "INTEGRATION_API_KEY", headers: ["x-api-key"] }
+];
+function isKnownMachine(req, path2) {
+  const rule = MACHINES.find((m) => m.method.test(req.method) && m.path.test(path2));
+  const expected = rule && process.env[rule.secret];
+  if (!rule || !expected) return false;
+  const given = [
+    ...rule.headers.map((h) => req.headers[h]),
+    req.headers.authorization?.replace(/^Bearer\s+/i, ""),
+    rule.inUrl ? req.query.secret : void 0
+  ];
+  return given.some((g) => typeof g === "string" && same(g, expected));
+}
+var PUBLIC = ["/api", "/api/health", "/api/auth/login", "/api/auth/logout"];
+var refuse = (res, status, error) => res.status(status).json({ success: false, error, timestamp: (/* @__PURE__ */ new Date()).toISOString() });
+async function requireLogin(req, res, next) {
+  try {
+    const path2 = req.path.replace(/\/+$/, "");
+    if (PUBLIC.includes(path2) || isKnownMachine(req, path2) || await isLoggedIn(req)) return next();
+    return refuse(res, 401, "Please log in.");
+  } catch (err) {
+    return next(err);
+  }
+}
+var authRoutes = Router13();
+var cookieOptions = { httpOnly: true, sameSite: "strict", secure: Boolean(process.env.VERCEL), path: "/" };
+authRoutes.post("/login", async (req, res) => {
+  const key = await sessionKey();
+  if (!key) return refuse(res, 503, `Login is not set up. Set APP_PASSWORD (at least ${MIN_PASSWORD} characters) on the server.`);
+  const password = typeof req.body?.password === "string" ? req.body.password.slice(0, 200) : "";
+  if (!crypto2.timingSafeEqual(await deriveKey(password), key)) {
+    await new Promise((r) => setTimeout(r, 700));
+    return refuse(res, 401, "Wrong password.");
+  }
+  res.cookie(COOKIE, sign(Date.now() + SESSION_SECONDS * 1e3, key), { ...cookieOptions, maxAge: SESSION_SECONDS * 1e3 });
+  res.json({ success: true, data: { loggedIn: true } });
+});
+authRoutes.post("/logout", (_req, res) => {
+  res.clearCookie(COOKIE, cookieOptions);
+  res.json({ success: true, data: { loggedIn: false } });
+});
+authRoutes.get("/me", (_req, res) => {
+  res.json({ success: true, data: { loggedIn: true } });
+});
+
 // backend/src/index.ts
 var app = express();
 var PORT = process.env.PORT || 5e3;
@@ -6699,6 +6869,8 @@ app.use((req, res, next) => {
   }
   next();
 });
+app.use(requireLogin);
+app.use("/api/auth", authRoutes);
 app.use("/api/leads", leadRoutes);
 app.use("/api/agents", agentRoutes);
 app.use("/api/campaigns", campaignRoutes);

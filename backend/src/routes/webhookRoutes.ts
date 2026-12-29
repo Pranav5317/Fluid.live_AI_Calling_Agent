@@ -41,22 +41,7 @@ webhookRoutes.post('/sarvam-call-end', async (req, res) => {
     });
   }
 
-  // 3. Shared-secret check (X-Webhook-Secret / X-Sarvam-Secret / Authorization: Bearer)
-  const expectedSecret = process.env.SARVAM_WEBHOOK_SECRET;
-  if (expectedSecret) {
-    const incomingSecret =
-      (req.headers['x-webhook-secret'] as string) ||
-      (req.headers['x-sarvam-secret'] as string) ||
-      (req.headers['authorization'] as string);
-
-    if (!incomingSecret || (incomingSecret !== expectedSecret && incomingSecret !== `Bearer ${expectedSecret}`)) {
-      return res.status(401).json({
-        success: false,
-        error: 'Unauthorized: Webhook secret mismatch',
-        timestamp: new Date().toISOString(),
-      });
-    }
-  }
+  // 3. The shared secret (SARVAM_WEBHOOK_SECRET) is checked in requireLogin.ts
 
   // 4. Validate JSON object payload
   const payload = req.body;
@@ -104,22 +89,6 @@ webhookRoutes.post('/sarvam-call-end', async (req, res) => {
 // POST /api/webhooks/sarvam (Sarvam Webhook Listener Endpoint)
 webhookRoutes.post('/sarvam', async (req, res) => {
   try {
-    const expectedSecret = process.env.SARVAM_WEBHOOK_SECRET;
-    if (expectedSecret) {
-      const incomingSecret =
-        (req.headers['x-webhook-secret'] as string) ||
-        (req.headers['x-sarvam-secret'] as string) ||
-        (req.headers['authorization'] as string);
-
-      if (!incomingSecret || (incomingSecret !== expectedSecret && incomingSecret !== `Bearer ${expectedSecret}`)) {
-        return res.status(401).json({
-          success: false,
-          error: 'Unauthorized: Webhook authentication secret mismatch',
-          timestamp: new Date().toISOString(),
-        });
-      }
-    }
-
     const result = await serverWebhookService.processSarvamWebhook(req.body);
     res.status(200).json({
       success: true,

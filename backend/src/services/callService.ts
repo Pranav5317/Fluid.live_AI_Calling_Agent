@@ -6,6 +6,13 @@ import { r2StorageService } from './r2StorageService';
 import { callAnalyticsService } from './callAnalyticsService';
 import { buildLeadAgentVariables } from './callSchedulerService';
 
+// Where Sarvam posts the result. It carries the secret, because our address refuses results without it.
+function sarvamWebhookUrl(): string {
+  const url = new URL(process.env.SARVAM_WEBHOOK_URL || 'https://fluid-live-calling-agent.vercel.app/api/webhooks/sarvam');
+  if (process.env.SARVAM_WEBHOOK_SECRET) url.searchParams.set('secret', process.env.SARVAM_WEBHOOK_SECRET);
+  return url.toString();
+}
+
 export interface InitiateTestCallDTO {
   agentVersionId: string;
   phoneNumberId: string;
@@ -130,7 +137,7 @@ export class ServerCallService {
       outroMessage: config.closingBehavior || config.outroMessage,
       systemPrompt: config.systemPrompt,
       agentVariables,
-      webhookUrl: process.env.SARVAM_WEBHOOK_URL || 'https://fluid-live-calling-agent.vercel.app/api/webhooks/sarvam',
+      webhookUrl: sarvamWebhookUrl(),
     });
 
     // 4. On Provider Initiation Success, persist pending Call record

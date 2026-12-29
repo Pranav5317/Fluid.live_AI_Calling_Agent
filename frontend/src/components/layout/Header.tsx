@@ -13,6 +13,7 @@ import {
 } from 'lucide-react';
 import { businessService } from '../../services/businessService';
 import { callService } from '../../services/callService';
+import { apiClient } from '../../services/apiClient';
 import { Business, Call } from '../../types';
 import { formatDuration } from '../../lib/formatters';
 import { NavRoute } from './Sidebar';
@@ -276,8 +277,9 @@ export const Header: React.FC<HeaderProps> = ({
             <Button
               variant="danger"
               size="sm"
-              onClick={() => {
+              onClick={async () => {
                 setIsSignOutModalOpen(false);
+                await apiClient.post('/auth/logout').catch(() => {});
                 window.location.reload();
               }}
             >

@@ -12,6 +12,7 @@ import { webhookRoutes } from './routes/webhookRoutes';
 import { businessRoutes } from './routes/businessRoutes';
 import { sarvamRoutes } from './routes/sarvamRoutes';
 import { integrationRoutes } from './routes/integrationRoutes';
+import { requireLogin, authRoutes } from './middleware/requireLogin';
 import { callSchedulerService } from './services/callSchedulerService';
 
 const app = express();
@@ -46,6 +47,10 @@ app.use((req, res, next) => {
   }
   next();
 });
+
+// Everything below needs the team login or a machine's own secret, see requireLogin.ts
+app.use(requireLogin);
+app.use('/api/auth', authRoutes);
 
 // Register API Routes for Fluid.Live Modular Monolith Backend
 app.use('/api/leads', leadRoutes);

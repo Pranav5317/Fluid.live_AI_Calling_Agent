@@ -15,34 +15,7 @@ campaignRoutes.get('/scheduler/status', async (req, res) => {
   }
 });
 
-// Middleware: Protect scheduler tick endpoint when CRON_SECRET is configured
-const tickAuthMiddleware = (req: any, res: any, next: any) => {
-  const cronSecret = process.env.CRON_SECRET;
-  if (!cronSecret) return next();
-
-  const authHeader = req.headers.authorization;
-  const customHeader = req.headers['x-cron-secret'];
-  const querySecret = req.query?.secret;
-
-  const providedSecret = authHeader?.startsWith('Bearer ')
-    ? authHeader.slice(7).trim()
-    : (customHeader || querySecret || authHeader);
-
-  // Allow if provided secret matches CRON_SECRET
-  if (providedSecret === cronSecret) return next();
-
-  // Allow internal requests originating from same host dashboard
-  const host = req.headers.host;
-  const referer = req.headers.referer;
-  if (referer && host && referer.includes(host)) return next();
-
-  return res.status(401).json({
-    success: false,
-    error: 'Unauthorized: Invalid or missing CRON_SECRET. Pass Authorization: Bearer <CRON_SECRET> or ?secret=<CRON_SECRET>',
-    timestamp: new Date().toISOString(),
-  });
-};
-
+// Needs the login or CRON_SECRET, checked in requireLogin.ts
 // POST & GET /api/campaigns/scheduler/tick (Supports Vercel Cron, GitHub Actions, and Webhooks)
 const handleSchedulerTick = async (req: any, res: any) => {
   try {
@@ -58,8 +31,8 @@ const handleSchedulerTick = async (req: any, res: any) => {
   }
 };
 
-campaignRoutes.post('/scheduler/tick', tickAuthMiddleware, handleSchedulerTick);
-campaignRoutes.get('/scheduler/tick', tickAuthMiddleware, handleSchedulerTick);
+campaignRoutes.post('/scheduler/tick', handleSchedulerTick);
+campaignRoutes.get('/scheduler/tick', handleSchedulerTick);
 
 // --- FEATURE 3: CADENCE & RETRY ENGINE ROUTES (Placed before /:id) ---
 // GET /api/campaigns/cadence/policy
