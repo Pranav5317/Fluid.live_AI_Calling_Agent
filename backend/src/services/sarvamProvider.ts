@@ -322,7 +322,7 @@ export class BackendSarvamProvider implements IBackendSarvamProvider {
           }
         }
 
-        const appVersion = Number(process.env.SARVAM_APP_VERSION) || 1;
+        const appVersion = Number(process.env.SARVAM_APP_VERSION) || 4;
 
         // Ensure E.164 phone formatting without spaces or dashes for carrier gateway
         const rawDigits = (params.toPhoneNumber || '').replace(/\D/g, '');
@@ -690,6 +690,24 @@ export class BackendSarvamProvider implements IBackendSarvamProvider {
       console.error(`[Sarvam Provider] Error fetching interactions: ${err?.message}`);
       return { items: [], total: 0 };
     }
+  }
+
+  // Every dial attempt since a given time, connected or not. null means Sarvam couldn't be asked.
+  async fetchAttempts(since: Date): Promise<any[] | null> {
+    const apiKey = this.getApiKey();
+    if (!apiKey) return null;
+    // ponytail: one page of 1000, follow next_page_uri if three days ever hold more
+    const query = new URLSearchParams({ start_datetime: since.toISOString(), end_datetime: new Date().toISOString(), limit: '1000' });
+    const res = await fetch(`${this.baseUrl}/analytics/v1/${this.orgId}/${this.workspaceId}/${this.defaultAppId}/attempts?${query}`, {
+      headers: { 'X-API-Key': apiKey },
+      signal: AbortSignal.timeout(20000),
+    });
+    if (!res.ok) {
+      console.warn(`[Sarvam Provider] HTTP ${res.status} fetching call attempts`);
+      return null;
+    }
+    const { items } = await res.json();
+    return Array.isArray(items) ? items : null;
   }
 
   async provisionNumber(_areaCode = '800') {

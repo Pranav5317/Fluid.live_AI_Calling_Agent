@@ -1,6 +1,7 @@
 import prisma from '../lib/prisma';
 import { backendSarvamProvider } from './sarvamProvider';
 import { callRepository } from '../repositories/callRepository';
+import { serverWebhookService } from './webhookService';
 
 /**
  * Extracts Sarvam Input Variables from a Lead's metadata so scheduled/campaign
@@ -368,6 +369,11 @@ export class CallSchedulerService {
     const windowInfo = this.getCallingWindowInfo();
 
     try {
+      // 0. Bring in finished calls first, also outside calling hours. A failure here must not stop the dialling.
+      if (!isDryRun && !options?.leadId) {
+        await serverWebhookService.collectResults().catch(err => console.warn('[Results] Collecting failed:', err?.message));
+      }
+
       // 1. Guard: Check Safe Legal Calling Window
       if (!windowInfo.isOpen && !options?.forceIgnoreWindow) {
         console.log(`[Dynamic Scheduler] Calling window closed (${windowInfo.currentISTTime}, ${windowInfo.dayOfWeek}). Dispatches paused until ${windowInfo.nextWindowStart}.`);

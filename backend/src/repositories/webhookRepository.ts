@@ -501,7 +501,10 @@ export class WebhookRepository {
       connectivityStatus === 'busy' ||
       connectivityStatus === 'no_answer' ||
       connectivityStatus === 'failed' ||
-      completionStatus === 'failed'
+      completionStatus === 'failed' ||
+      // An answering machine picked up: nobody was reached, so try again later
+      payload.ended_by === 'VOICEMAIL' ||
+      mergedVars.screening_status === 'unreachable'
     ) {
       outcome = 'unreachable';
     } else if (

@@ -1969,7 +1969,7 @@ var BackendSarvamProvider = class {
             }
           }
         }
-        const appVersion = Number(process.env.SARVAM_APP_VERSION) || 1;
+        const appVersion = Number(process.env.SARVAM_APP_VERSION) || 4;
         const rawDigits = (params.toPhoneNumber || "").replace(/\D/g, "");
         const normalizedToPhoneNumber = rawDigits.length === 10 ? `+91${rawDigits}` : rawDigits.startsWith("91") && rawDigits.length === 12 ? `+${rawDigits}` : params.toPhoneNumber.startsWith("+") ? `+${rawDigits}` : `+91${rawDigits}`;
         const payload = {
@@ -2271,6 +2271,22 @@ var BackendSarvamProvider = class {
       console.error(`[Sarvam Provider] Error fetching interactions: ${err?.message}`);
       return { items: [], total: 0 };
     }
+  }
+  // Every dial attempt since a given time, connected or not. null means Sarvam couldn't be asked.
+  async fetchAttempts(since) {
+    const apiKey = this.getApiKey();
+    if (!apiKey) return null;
+    const query = new URLSearchParams({ start_datetime: since.toISOString(), end_datetime: (/* @__PURE__ */ new Date()).toISOString(), limit: "1000" });
+    const res = await fetch(`${this.baseUrl}/analytics/v1/${this.orgId}/${this.workspaceId}/${this.defaultAppId}/attempts?${query}`, {
+      headers: { "X-API-Key": apiKey },
+      signal: AbortSignal.timeout(2e4)
+    });
+    if (!res.ok) {
+      console.warn(`[Sarvam Provider] HTTP ${res.status} fetching call attempts`);
+      return null;
+    }
+    const { items } = await res.json();
+    return Array.isArray(items) ? items : null;
   }
   async provisionNumber(_areaCode = "800") {
     return {
@@ -2682,6 +2698,1232 @@ var CallRepository = class {
 };
 var callRepository = new CallRepository();
 
+// backend/src/repositories/webhookRepository.ts
+function outboundHeaders(provider) {
+  const headers = { "Content-Type": "application/json" };
+  if (provider === "ats_outbound" && process.env.ATS_WEBHOOK_SECRET) {
+    headers["x-webhook-secret"] = process.env.ATS_WEBHOOK_SECRET;
+  }
+  return headers;
+}
+var WebhookRepository = class {
+  /**
+   * Moves a lead's campaign queue entry on after a call ends: completed, callback,
+   * retry (snapped into the calling window) or exhausted. Shared by both Sarvam receivers.
+   */
+  async updateQueueAfterCall(db, p) {
+    const cmpLead = await db.campaignLead.findUnique({
+      where: { campaignId_leadId: { campaignId: p.campaignId, leadId: p.leadId } }
+    });
+    if (!cmpLead) return null;
+    const { maxAttempts } = await callSchedulerService.loadPolicyFromDb();
+    const attemptCount = cmpLead.status === "calling" ? cmpLead.attemptCount : cmpLead.attemptCount + 1;
+    const requestedCallback = p.extracted?.callback_time;
+    let nextStatus = p.isCompleted ? "completed" : "retry_scheduled";
+    let nextAttemptAt = null;
+    if (requestedCallback && !isNaN(new Date(requestedCallback).getTime())) {
+      nextStatus = "callback";
+      nextAttemptAt = callSchedulerService.snapToCallingWindow(new Date(requestedCallback));
+    } else if (!p.isCompleted) {
+      if (attemptCount >= maxAttempts) {
+        nextStatus = "exhausted";
+      } else {
+        nextAttemptAt = callSchedulerService.calculateNextAttempt(attemptCount, p.outcome);
+      }
+    }
+    await db.campaignLead.update({
+      where: { id: cmpLead.id },
+      data: {
+        status: nextStatus,
+        attemptCount,
+        lastAttemptAt: p.receivedAt,
+        nextAttemptAt,
+        ...p.isCompleted ? { completedAt: p.receivedAt } : {}
+      }
+    });
+    return { queueStatus: nextStatus, attemptCount, maxAttempts, nextAttemptAt: nextAttemptAt?.toISOString() ?? null };
+  }
+  async getWebhookEvents() {
+    const list = await prisma_default.webhookEvent.findMany({
+      orderBy: { receivedAt: "desc" }
+    });
+    return list.map((e) => ({
+      id: e.id,
+      provider: e.provider,
+      eventType: e.eventType,
+      externalId: e.externalId,
+      payload: e.payload || {},
+      status: e.status,
+      receivedAt: e.receivedAt.toISOString(),
+      error: e.error || void 0
+    }));
+  }
+  async processSarvamWebhook(payload) {
+    const norm = backendSarvamProvider.normalizeWebhookPayload(payload);
+    const receivedAt = /* @__PURE__ */ new Date();
+    const dbEventId = `wh_evt_${Date.now()}_${Math.floor(Math.random() * 1e3)}`;
+    const existingEvent = await prisma_default.webhookEvent.findFirst({
+      where: { externalId: norm.providerEventId, status: "processed" }
+    });
+    if (existingEvent) {
+      await prisma_default.webhookEvent.create({
+        data: {
+          id: dbEventId,
+          provider: "sarvam",
+          eventType: norm.eventType,
+          externalId: `dup_${norm.providerEventId}_${Date.now()}`,
+          payload,
+          status: "processed",
+          receivedAt
+        }
+      });
+      return {
+        receivedEventId: dbEventId,
+        externalId: norm.providerEventId,
+        status: "duplicate_ignored",
+        processedAt: receivedAt.toISOString()
+      };
+    }
+    return await prisma_default.$transaction(async (tx) => {
+      await tx.webhookEvent.create({
+        data: {
+          id: dbEventId,
+          provider: "sarvam",
+          eventType: norm.eventType,
+          externalId: norm.providerEventId,
+          payload,
+          status: "processed",
+          receivedAt,
+          processedAt: receivedAt
+        }
+      });
+      let sideEffectContext = null;
+      let queueInfo = null;
+      const extracted = norm.extractedVariables || {};
+      if (norm.externalCallId && norm.canonicalStatus !== "unknown") {
+        const firstAgent = await tx.agent.findFirst();
+        const firstLead = await tx.lead.findFirst();
+        const firstPhone = await tx.phoneNumber.findFirst();
+        const agentId = norm.agentId || firstAgent?.id || "ag_default";
+        const agentVersionId = norm.agentVersionId || firstAgent?.currentVersionId || "agv_default";
+        const leadId = norm.leadId || firstLead?.id || "lead_default";
+        const phoneNumberId = firstPhone?.id || "phone_default";
+        const campaignId = norm.campaignId || null;
+        let existingCall = await tx.call.findUnique({
+          where: { externalCallId: norm.externalCallId }
+        });
+        if (!existingCall) {
+          existingCall = await tx.call.create({
+            data: {
+              id: `call_${Date.now()}_${Math.floor(Math.random() * 1e3)}`,
+              externalCallId: norm.externalCallId,
+              campaignId,
+              agentId,
+              agentVersionId,
+              leadId,
+              phoneNumberId,
+              status: norm.canonicalStatus,
+              outcome: norm.outcome || (norm.canonicalStatus === "completed" ? "successful_contact" : "unreachable"),
+              durationSeconds: norm.durationSeconds || 0,
+              startedAt: new Date(Date.now() - (norm.durationSeconds || 0) * 1e3),
+              endedAt: norm.canonicalStatus === "completed" || norm.canonicalStatus === "failed" ? receivedAt : null,
+              transcript: norm.transcript || [
+                { id: "t1", speaker: "agent", text: "Hello, calling on behalf of Fluid.Live.", timestampSeconds: 2 },
+                { id: "t2", speaker: "lead", text: "Thank you.", timestampSeconds: 8 }
+              ],
+              extractedVariables: norm.extractedVariables || {}
+            }
+          });
+        } else {
+          existingCall = await tx.call.update({
+            where: { id: existingCall.id },
+            data: {
+              status: norm.canonicalStatus,
+              ...norm.outcome ? { outcome: norm.outcome } : {},
+              ...norm.durationSeconds ? { durationSeconds: norm.durationSeconds } : {},
+              ...norm.canonicalStatus === "completed" || norm.canonicalStatus === "failed" ? { endedAt: receivedAt } : {},
+              ...norm.transcript ? { transcript: norm.transcript } : {},
+              ...norm.extractedVariables ? { extractedVariables: norm.extractedVariables } : {}
+            }
+          });
+        }
+        if ((norm.canonicalStatus === "completed" || norm.canonicalStatus === "in-progress") && norm.durationSeconds > 0) {
+          const existingUsage = await tx.usageEvent.findFirst({
+            where: { callId: existingCall.id }
+          });
+          if (!existingUsage) {
+            const usageId = `usg_${Date.now()}_${Math.floor(Math.random() * 1e3)}`;
+            const durationMinutes = Number(((norm.durationSeconds || 0) / 60).toFixed(2));
+            const newUsage = await tx.usageEvent.create({
+              data: {
+                id: usageId,
+                callId: existingCall.id,
+                campaignId,
+                agentId: existingCall.agentId,
+                durationMinutes,
+                providerCostUnits: norm.providerCostUnits || Number((durationMinutes * 0.05).toFixed(3)),
+                platformCostUnits: norm.platformCostUnits || Number((durationMinutes * 0.08).toFixed(3)),
+                timestamp: receivedAt
+              }
+            });
+            await tx.call.update({
+              where: { id: existingCall.id },
+              data: { usageEventId: newUsage.id }
+            });
+          }
+        }
+        if (campaignId) {
+          await tx.campaign.update({
+            where: { id: campaignId },
+            data: {
+              callsAttempted: { increment: 1 },
+              ...norm.canonicalStatus === "completed" ? { completedCalls: { increment: 1 } } : {},
+              minutesUsed: { increment: Number(((norm.durationSeconds || 0) / 60).toFixed(2)) }
+            }
+          });
+          queueInfo = await this.updateQueueAfterCall(tx, {
+            campaignId,
+            leadId: existingCall.leadId,
+            isCompleted: norm.canonicalStatus === "completed" && norm.outcome !== "unreachable",
+            outcome: norm.outcome || "unreachable",
+            extracted,
+            receivedAt
+          });
+        }
+        if (existingCall) {
+          sideEffectContext = {
+            callId: existingCall.id,
+            leadId: existingCall.leadId,
+            campaignId,
+            status: norm.canonicalStatus,
+            outcome: norm.outcome,
+            extractedVariables: extracted,
+            ...queueInfo || {}
+          };
+          if (extracted.do_not_call === true || extracted.opt_out === true) {
+            await tx.lead.update({
+              where: { id: existingCall.leadId },
+              data: {
+                doNotCall: true,
+                dncReason: "Candidate opted out during AI screening call",
+                dncUpdatedAt: receivedAt
+              }
+            });
+            await tx.campaignLead.updateMany({
+              where: { leadId: existingCall.leadId },
+              data: { status: "dnc_blocked", nextAttemptAt: null }
+            });
+          }
+        }
+      }
+      return {
+        receivedEventId: dbEventId,
+        externalId: norm.providerEventId,
+        status: "processed",
+        processedAt: receivedAt.toISOString(),
+        _sideEffectContext: sideEffectContext
+      };
+    }).then(async (txResult) => {
+      const ctx = txResult._sideEffectContext;
+      delete txResult._sideEffectContext;
+      if (!ctx) return txResult;
+      await this.dispatchPostCallWebhooks(ctx);
+      return txResult;
+    });
+  }
+  async dispatchPostCallWebhooks(ctx) {
+    const lead = await prisma_default.lead.findUnique({ where: { id: ctx.leadId } });
+    if (!lead) return;
+    const call = await prisma_default.call.findUnique({
+      where: { id: ctx.callId },
+      select: { startedAt: true, durationSeconds: true, transcript: true }
+    });
+    const dispatch = async (provider, url, eventType, body) => {
+      if (!url) return;
+      try {
+        const resp = await fetch(url, {
+          method: "POST",
+          headers: outboundHeaders(provider),
+          body: JSON.stringify(body)
+        });
+        if (!resp.ok) {
+          throw new Error(`HTTP ${resp.status}`);
+        }
+      } catch (err) {
+        await prisma_default.webhookEvent.create({
+          data: {
+            provider,
+            eventType,
+            externalId: `dlq_${provider}_${ctx.callId}_${Date.now()}`,
+            payload: body,
+            status: "failed",
+            error: err?.message || "Outbound webhook delivery failed",
+            receivedAt: /* @__PURE__ */ new Date()
+          }
+        });
+      }
+    };
+    await dispatch(
+      "ats_outbound",
+      process.env.ATS_WEBHOOK_URL,
+      "screening.completed",
+      {
+        event: "screening.completed",
+        callId: ctx.callId,
+        campaignId: ctx.campaignId,
+        lead: { id: lead.id, name: lead.name, phone: lead.phone, email: lead.email, metadata: lead.metadata },
+        status: ctx.status,
+        outcome: ctx.outcome,
+        extractedVariables: ctx.extractedVariables,
+        startedAt: call?.startedAt ?? null,
+        durationSeconds: call?.durationSeconds ?? null,
+        transcript: call?.transcript ?? [],
+        queueStatus: ctx.queueStatus ?? null,
+        attemptCount: ctx.attemptCount ?? null,
+        maxAttempts: ctx.maxAttempts ?? null,
+        nextAttemptAt: ctx.nextAttemptAt ?? null
+      }
+    );
+    if (ctx.outcome === "unreachable" || ctx.status === "busy" || ctx.status === "no_answer") {
+      await dispatch(
+        "whatsapp_callback",
+        process.env.WHATSAPP_WEBHOOK_URL,
+        "callback.invite_requested",
+        {
+          event: "callback.invite_requested",
+          leadId: lead.id,
+          name: lead.name,
+          phone: lead.phone,
+          callbackEndpoint: "/api/integrations/callback-slot",
+          availablePresets: ["morning_10_12", "midday_12_2", "afternoon_2_4", "late_afternoon_4_6", "evening_6_8"]
+        }
+      );
+    }
+    if (ctx.extractedVariables?.screening_status === "passed") {
+      await dispatch(
+        "calendar_booking",
+        process.env.CALENDAR_BOOKING_WEBHOOK_URL,
+        "interview.ready_to_book",
+        {
+          event: "interview.ready_to_book",
+          leadId: lead.id,
+          name: lead.name,
+          phone: lead.phone,
+          email: lead.email,
+          role: ctx.extractedVariables?.applied_role || lead.metadata?.applied_role
+        }
+      );
+    }
+  }
+  async reprocessEvent(eventId) {
+    const existing = await prisma_default.webhookEvent.findUnique({ where: { id: eventId } });
+    if (!existing) {
+      throw new Error(`Webhook event not found: ${eventId}`);
+    }
+    if (existing.externalId?.startsWith("dlq_")) {
+      const targetUrlMap = {
+        ats_outbound: process.env.ATS_WEBHOOK_URL,
+        whatsapp_callback: process.env.WHATSAPP_WEBHOOK_URL,
+        calendar_booking: process.env.CALENDAR_BOOKING_WEBHOOK_URL
+      };
+      const targetUrl = targetUrlMap[existing.eventType];
+      if (!targetUrl) {
+        const msg = `Target webhook URL for '${existing.eventType}' is not configured in environment variables`;
+        await prisma_default.webhookEvent.update({ where: { id: eventId }, data: { status: "failed", error: msg } });
+        throw new Error(msg);
+      }
+      const resp = await fetch(targetUrl, {
+        method: "POST",
+        headers: outboundHeaders(existing.provider),
+        body: JSON.stringify(existing.payload || {})
+      });
+      if (!resp.ok) {
+        const msg = `Retry failed with HTTP ${resp.status}`;
+        await prisma_default.webhookEvent.update({ where: { id: eventId }, data: { status: "failed", error: msg } });
+        throw new Error(msg);
+      }
+    } else if (existing.provider === "sarvam") {
+      await this.processSarvamWebhook(existing.payload || {});
+    }
+    const updated = await prisma_default.webhookEvent.update({
+      where: { id: eventId },
+      data: {
+        status: "processed",
+        error: null,
+        receivedAt: /* @__PURE__ */ new Date()
+      }
+    });
+    return {
+      id: updated.id,
+      provider: updated.provider,
+      eventType: updated.eventType,
+      externalId: updated.externalId,
+      payload: updated.payload || {},
+      status: updated.status,
+      receivedAt: updated.receivedAt.toISOString()
+    };
+  }
+  /**
+   * Processes Sarvam post-call end webhook payloads (both OUTBOUND and INBOUND).
+   * Idempotent via interaction_id (or attempt_id for outbound) upserts.
+   */
+  async processSarvamCallEnd(payload) {
+    const isOutbound = Boolean(payload.campaign_id);
+    const isInbound = !isOutbound && Boolean(payload.deployment_id);
+    const direction = isInbound ? "inbound" : "outbound";
+    const interactionId = payload.interaction_id || null;
+    const attemptId = payload.attempt_id || null;
+    const dedupKey = interactionId || (isOutbound ? attemptId : null) || attemptId || payload.deployment_id || null;
+    if (!dedupKey) {
+      throw new Error("Payload must include interaction_id, attempt_id, or deployment_id");
+    }
+    const receivedAt = /* @__PURE__ */ new Date();
+    const connectivityStatus = payload.connectivity_status ?? null;
+    const completionStatus = payload.completion_status ?? null;
+    const initialVars = payload.initial_agent_variables && typeof payload.initial_agent_variables === "object" ? payload.initial_agent_variables : {};
+    const finalVars = payload.final_agent_variables && typeof payload.final_agent_variables === "object" ? payload.final_agent_variables : {};
+    const outputVars = payload.output_agent_variables && typeof payload.output_agent_variables === "object" ? payload.output_agent_variables : {};
+    const mergedVars = {
+      ...initialVars,
+      ...finalVars,
+      ...outputVars
+    };
+    let status = "completed";
+    if (completionStatus === "failed" || connectivityStatus === "failed" || connectivityStatus === "busy" || connectivityStatus === "no_answer") {
+      status = "failed";
+    }
+    let outcome = "successful_contact";
+    if (connectivityStatus === "busy" || connectivityStatus === "no_answer" || connectivityStatus === "failed" || completionStatus === "failed" || // An answering machine picked up: nobody was reached, so try again later
+    payload.ended_by === "VOICEMAIL" || mergedVars.screening_status === "unreachable") {
+      outcome = "unreachable";
+    } else if (mergedVars.screening_status === "callback_requested" || mergedVars.follow_up_preference === "callback") {
+      outcome = "callback_requested";
+    } else if (mergedVars.screening_status === "not_interested" || mergedVars.interest_level === "not_interested") {
+      outcome = "not_interested";
+    }
+    const durationSeconds = Math.max(0, Math.round(Number(payload.duration ?? 0) || 0));
+    const startedAt = payload.start_datetime ? new Date(payload.start_datetime) : payload.executed_at ? new Date(payload.executed_at) : new Date(receivedAt.getTime() - durationSeconds * 1e3);
+    const endedAt = payload.end_datetime ? new Date(payload.end_datetime) : receivedAt;
+    const transcript = Array.isArray(payload.interaction_transcript) ? payload.interaction_transcript.map((turn, idx) => ({
+      id: `t_${idx + 1}`,
+      speaker: turn?.role === "agent" || turn?.role === "assistant" ? "agent" : "lead",
+      text: turn?.en_text || turn?.indic_text || "",
+      ...turn?.indic_text ? { indicText: turn.indic_text } : {},
+      timestampSeconds: (idx + 1) * 4
+    })) : [];
+    const extractedVariables = {
+      ...mergedVars,
+      _direction: direction,
+      _sarvam_interaction_id: interactionId,
+      _attempt_id: attemptId,
+      _recording_url: payload.recording_url ?? null,
+      _completion_status: completionStatus,
+      _connectivity_status: connectivityStatus,
+      _next_action_status: payload.next_action_status ?? null,
+      _failure_reason: payload.failure_reason ?? null,
+      _retry_attempt: payload.retry_attempt ?? null,
+      _cohort_id: payload.cohort_id ?? null,
+      _deployment_id: payload.deployment_id ?? null,
+      _agent_phone_number: payload.agent_phone_number ?? null,
+      _user_phone_number: payload.user_phone_number ?? null,
+      _output_agent_variables: payload.output_agent_variables ?? null,
+      _metadata: payload.metadata ?? null
+    };
+    const normalizeDigits = (phone) => (phone || "").replace(/\D/g, "").slice(-10);
+    const callerDigits = normalizeDigits(payload.user_phone_number);
+    const existingCall = await prisma_default.call.findFirst({
+      where: {
+        OR: [
+          { externalCallId: dedupKey },
+          ...attemptId && attemptId !== dedupKey ? [{ externalCallId: attemptId }] : []
+        ]
+      }
+    });
+    const [defaultAgent, phoneNumbers] = await Promise.all([
+      prisma_default.agent.findFirst(),
+      prisma_default.phoneNumber.findMany()
+    ]);
+    const findLeadById = async (id) => id ? await prisma_default.lead.findUnique({ where: { id: String(id) } }) || void 0 : void 0;
+    let matchedLead = await findLeadById(existingCall?.leadId) || await findLeadById(payload.metadata?.lead_id) || await findLeadById(payload.user_identifier) || (callerDigits ? (await prisma_default.lead.findMany({ where: { phone: { endsWith: callerDigits } } })).find((l) => normalizeDigits(l.phone) === callerDigits) : void 0) || (!callerDigits && mergedVars.user_name ? await prisma_default.lead.findFirst({
+      where: { name: { equals: String(mergedVars.user_name).trim(), mode: "insensitive" } }
+    }) || void 0 : void 0);
+    if (!matchedLead) {
+      const leadName = String(mergedVars.user_name || "").trim() || String(payload.user_identifier || "").trim() || String(payload.user_phone_number || "").trim() || (direction === "inbound" ? "Inbound Caller" : "Outbound Contact");
+      const leadPhone = String(payload.user_phone_number || "Unknown");
+      matchedLead = await prisma_default.lead.create({
+        data: {
+          id: `lead_${Date.now()}_${Math.floor(Math.random() * 1e3)}`,
+          name: leadName,
+          phone: leadPhone,
+          metadata: {
+            source: `sarvam_${direction}_webhook`,
+            ...mergedVars.applied_role ? { role: mergedVars.applied_role } : {}
+          }
+        }
+      });
+    }
+    const matchedPhone = phoneNumbers.find((p) => normalizeDigits(p.phoneNumber) === normalizeDigits(payload.agent_phone_number)) || phoneNumbers[0];
+    let resolvedCampaignId = null;
+    if (payload.campaign_id) {
+      const cmp = await prisma_default.campaign.findUnique({ where: { id: String(payload.campaign_id) } });
+      if (cmp) resolvedCampaignId = cmp.id;
+    }
+    const callId = existingCall?.id || `call_${Date.now()}_${Math.floor(Math.random() * 1e3)}`;
+    const agentId = existingCall?.agentId || defaultAgent?.id || "ag_sarvam_prod_01";
+    const agentVersionId = existingCall?.agentVersionId || defaultAgent?.currentVersionId || "agv_sarvam_prod_v1";
+    const phoneNumberId = existingCall?.phoneNumberId || matchedPhone?.id || "phone_sarvam_prod_01";
+    const intelligence = callAnalyticsService.analyzeCall({
+      id: callId,
+      externalCallId: dedupKey,
+      campaignId: existingCall?.campaignId ?? resolvedCampaignId ?? void 0,
+      agentId,
+      agentVersionId,
+      leadId: existingCall?.leadId || matchedLead.id,
+      leadName: matchedLead.name,
+      leadPhone: matchedLead.phone,
+      phoneNumberId,
+      status,
+      outcome,
+      durationSeconds,
+      startedAt: startedAt.toISOString(),
+      endedAt: endedAt.toISOString(),
+      transcript,
+      extractedVariables
+    });
+    extractedVariables.intelligence = intelligence;
+    const savedCall = existingCall ? await prisma_default.call.update({
+      where: { id: existingCall.id },
+      data: {
+        externalCallId: dedupKey,
+        status,
+        outcome,
+        durationSeconds,
+        startedAt,
+        endedAt,
+        transcript,
+        extractedVariables: {
+          ...existingCall.extractedVariables || {},
+          ...extractedVariables
+        }
+      }
+    }) : await prisma_default.call.create({
+      data: {
+        id: callId,
+        externalCallId: dedupKey,
+        campaignId: resolvedCampaignId,
+        agentId,
+        agentVersionId,
+        leadId: matchedLead.id,
+        phoneNumberId,
+        status,
+        outcome,
+        durationSeconds,
+        startedAt,
+        endedAt,
+        transcript,
+        extractedVariables
+      }
+    });
+    const existingEvt = await prisma_default.webhookEvent.findUnique({ where: { externalId: dedupKey } });
+    if (existingEvt) {
+      await prisma_default.webhookEvent.update({
+        where: { id: existingEvt.id },
+        data: {
+          payload,
+          status: "processed",
+          processedAt: receivedAt,
+          error: null
+        }
+      });
+    } else {
+      await prisma_default.webhookEvent.create({
+        data: {
+          id: `wh_evt_${Date.now()}_${Math.floor(Math.random() * 1e3)}`,
+          provider: "sarvam",
+          eventType: `sarvam_${direction}_call_end`,
+          externalId: dedupKey,
+          payload,
+          status: "processed",
+          receivedAt,
+          processedAt: receivedAt
+        }
+      });
+    }
+    console.log(
+      `[Sarvam Call-End Webhook] Upserted ${direction} call ${savedCall.id} (dedupKey=${dedupKey}, status=${status}, outcome=${outcome}, duration=${durationSeconds}s)`
+    );
+    if (!existingEvt) {
+      const campaignId = savedCall.campaignId;
+      const queueInfo = campaignId ? await this.updateQueueAfterCall(prisma_default, {
+        campaignId,
+        leadId: savedCall.leadId,
+        isCompleted: status === "completed" && outcome !== "unreachable",
+        outcome: connectivityStatus === "busy" ? "busy" : outcome,
+        extracted: mergedVars,
+        receivedAt
+      }) : null;
+      if (mergedVars.do_not_call === true || mergedVars.opt_out === true) {
+        await prisma_default.lead.update({
+          where: { id: savedCall.leadId },
+          data: { doNotCall: true, dncReason: "Candidate opted out during AI screening call", dncUpdatedAt: receivedAt }
+        });
+        await prisma_default.campaignLead.updateMany({
+          where: { leadId: savedCall.leadId },
+          data: { status: "dnc_blocked", nextAttemptAt: null }
+        });
+      }
+      await this.dispatchPostCallWebhooks({
+        callId: savedCall.id,
+        leadId: savedCall.leadId,
+        campaignId,
+        status,
+        outcome,
+        extractedVariables: mergedVars,
+        ...queueInfo || {}
+      });
+    }
+    return {
+      callId: savedCall.id,
+      direction,
+      dedupKey,
+      status,
+      outcome
+    };
+  }
+};
+var webhookRepository = new WebhookRepository();
+
+// backend/src/services/r2StorageService.ts
+import {
+  S3Client,
+  PutObjectCommand,
+  GetObjectCommand,
+  HeadObjectCommand
+} from "@aws-sdk/client-s3";
+var R2StorageService = class {
+  client = null;
+  bucketName = "";
+  publicUrl;
+  constructor(config) {
+    this.initialize(config);
+  }
+  initialize(config) {
+    const clean = (val) => (val || "").replace(/^\uFEFF/, "").trim();
+    const accountId = clean(config?.accountId || process.env.R2_ACCOUNT_ID || process.env.CLOUDFLARE_R2_ACCOUNT_ID);
+    const accessKeyId = clean(config?.accessKeyId || process.env.R2_ACCESS_KEY_ID || process.env.CLOUDFLARE_R2_ACCESS_KEY_ID);
+    const secretAccessKey = clean(config?.secretAccessKey || process.env.R2_SECRET_ACCESS_KEY || process.env.CLOUDFLARE_R2_SECRET_ACCESS_KEY);
+    this.bucketName = clean(config?.bucketName || process.env.R2_BUCKET_NAME || process.env.CLOUDFLARE_R2_BUCKET_NAME);
+    const rawPublicUrl = config?.publicUrl || process.env.R2_PUBLIC_URL || process.env.CLOUDFLARE_R2_PUBLIC_URL;
+    this.publicUrl = rawPublicUrl ? clean(rawPublicUrl) : void 0;
+    if (accountId && accessKeyId && secretAccessKey && this.bucketName) {
+      try {
+        this.client = new S3Client({
+          region: "auto",
+          endpoint: `https://${accountId}.r2.cloudflarestorage.com`,
+          credentials: {
+            accessKeyId,
+            secretAccessKey
+          }
+        });
+        console.log(`[R2 Storage Service] Initialized Cloudflare R2 client for bucket: "${this.bucketName}"`);
+      } catch (err) {
+        console.error("[R2 Storage Service] Failed to initialize S3Client:", err?.message);
+        this.client = null;
+      }
+    } else {
+      this.client = null;
+    }
+  }
+  isConfigured() {
+    return this.client !== null && Boolean(this.bucketName);
+  }
+  getStorageStatus() {
+    return {
+      enabled: this.isConfigured(),
+      bucketName: this.bucketName || null,
+      provider: "Cloudflare R2 (S3 API)",
+      hasPublicUrl: Boolean(this.publicUrl)
+    };
+  }
+  /**
+   * Uploads call audio recording buffer to Cloudflare R2
+   */
+  async uploadCallAudio(callId, audioBuffer, contentType = "audio/wav") {
+    if (!this.client || !this.bucketName) {
+      return null;
+    }
+    const key = `recordings/${callId}.wav`;
+    try {
+      console.log(`[R2 Storage Service] Archiving call audio to Cloudflare R2: s3://${this.bucketName}/${key} (${audioBuffer.length} bytes)...`);
+      await this.client.send(
+        new PutObjectCommand({
+          Bucket: this.bucketName,
+          Key: key,
+          Body: audioBuffer,
+          ContentType: contentType,
+          Metadata: {
+            callId,
+            archivedAt: (/* @__PURE__ */ new Date()).toISOString()
+          }
+        })
+      );
+      const publicUrl = this.publicUrl ? `${this.publicUrl.replace(/\/$/, "")}/${key}` : void 0;
+      console.log(`[R2 Storage Service] Successfully archived call audio to R2: ${key}`);
+      return { key, url: publicUrl };
+    } catch (err) {
+      console.error(`[R2 Storage Service] Failed to upload audio to R2 for call ${callId}:`, err?.message);
+      return null;
+    }
+  }
+  /**
+   * Retrieves call audio from Cloudflare R2
+   */
+  async getCallAudio(callId) {
+    if (!this.client || !this.bucketName) {
+      return null;
+    }
+    const key = `recordings/${callId}.wav`;
+    try {
+      const response = await this.client.send(
+        new GetObjectCommand({
+          Bucket: this.bucketName,
+          Key: key
+        })
+      );
+      if (!response.Body) {
+        return null;
+      }
+      const stream = response.Body;
+      const chunks = [];
+      for await (const chunk of stream) {
+        chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+      }
+      const buffer = Buffer.concat(chunks);
+      const contentType = response.ContentType || "audio/wav";
+      console.log(`[R2 Storage Service] Served call recording directly from Cloudflare R2 for call: ${callId}`);
+      return { buffer, contentType };
+    } catch (err) {
+      if (err.name === "NoSuchKey" || err.$metadata?.httpStatusCode === 404) {
+        return null;
+      }
+      console.warn(`[R2 Storage Service] Error reading audio for call ${callId} from R2:`, err?.message);
+      return null;
+    }
+  }
+  /**
+   * Checks if audio recording already exists in Cloudflare R2
+   */
+  async hasCallAudio(callId) {
+    if (!this.client || !this.bucketName) {
+      return false;
+    }
+    const key = `recordings/${callId}.wav`;
+    try {
+      await this.client.send(
+        new HeadObjectCommand({
+          Bucket: this.bucketName,
+          Key: key
+        })
+      );
+      return true;
+    } catch {
+      return false;
+    }
+  }
+};
+var r2StorageService = new R2StorageService();
+
+// backend/src/services/callService.ts
+function sarvamWebhookUrl() {
+  const url = new URL(process.env.SARVAM_WEBHOOK_URL || "https://fluid-live-calling-agent.vercel.app/api/webhooks/sarvam");
+  if (process.env.SARVAM_WEBHOOK_SECRET) url.searchParams.set("secret", process.env.SARVAM_WEBHOOK_SECRET);
+  return url.toString();
+}
+var ServerCallService = class {
+  async getCalls(options = {}) {
+    const calls = await callRepository.getCalls(options);
+    return calls.map((call) => {
+      call.extractedVariables = {
+        ...call.extractedVariables || {},
+        intelligence: callAnalyticsService.analyzeCall(call)
+      };
+      return call;
+    });
+  }
+  async getCallById(id) {
+    const call = await callRepository.getCallById(id);
+    if (call) {
+      call.extractedVariables = {
+        ...call.extractedVariables || {},
+        intelligence: callAnalyticsService.analyzeCall(call)
+      };
+    }
+    return call;
+  }
+  async auditCallIntelligence(callId) {
+    const call = await callRepository.getCallById(callId);
+    if (!call) {
+      throw new Error("Call record not found");
+    }
+    const intelligence = callAnalyticsService.analyzeCall(call);
+    const updatedExtracted = {
+      ...call.extractedVariables || {},
+      intelligence
+    };
+    await prisma_default.call.update({
+      where: { id: call.id },
+      data: {
+        extractedVariables: updatedExtracted
+      }
+    });
+    call.extractedVariables = updatedExtracted;
+    return call;
+  }
+  async initiateTestCall(dto) {
+    if (!dto.agentVersionId || !dto.phoneNumberId || !dto.toPhoneNumber) {
+      throw new Error("agentVersionId, phoneNumberId, and toPhoneNumber are required.");
+    }
+    const agentVersion = await prisma_default.agentVersion.findUnique({
+      where: { id: dto.agentVersionId },
+      include: { agent: true }
+    });
+    if (!agentVersion) {
+      throw new Error(`AgentVersion not found: ${dto.agentVersionId}`);
+    }
+    const phoneNumber = await prisma_default.phoneNumber.findUnique({
+      where: { id: dto.phoneNumberId }
+    });
+    if (!phoneNumber) {
+      throw new Error(`PhoneNumber not found: ${dto.phoneNumberId}`);
+    }
+    if (agentVersion.agent.businessId && phoneNumber.businessId && agentVersion.agent.businessId !== phoneNumber.businessId) {
+      throw new Error(`Tenant authorization failed: Agent business (${agentVersion.agent.businessId}) does not match PhoneNumber business (${phoneNumber.businessId}).`);
+    }
+    let leadId = dto.leadId;
+    if (!leadId) {
+      const firstLead = await prisma_default.lead.findFirst();
+      if (!firstLead) throw new Error("No lead available to initiate test call.");
+      leadId = firstLead.id;
+    }
+    const lead = await prisma_default.lead.findUnique({ where: { id: leadId } });
+    if (!lead) {
+      throw new Error(`Lead not found: ${leadId}`);
+    }
+    if (lead.doNotCall) {
+      throw new Error(`Lead ${lead.name} is marked Do Not Call (DNC): ${lead.dncReason || "Opted out"}`);
+    }
+    const mapping = await backendSarvamProvider.syncAgentConfig(
+      agentVersion.agentId,
+      agentVersion.id,
+      agentVersion.config
+    );
+    const config = agentVersion.config || {};
+    const agentVariables = buildLeadAgentVariables({
+      name: dto.userName || lead.name,
+      metadata: lead.metadata
+    });
+    const result = await backendSarvamProvider.initiateOutboundCall({
+      agentVersionId: agentVersion.id,
+      sarvamAgentId: config.sarvamAppId || mapping.sarvamAgentId,
+      connectionId: config.sarvamConnectionId || phoneNumber.providerId || void 0,
+      fromPhoneNumber: phoneNumber.phoneNumber,
+      toPhoneNumber: dto.toPhoneNumber,
+      leadId: lead.id,
+      userName: dto.userName || lead.name,
+      initialBotMessage: config.firstGreeting || config.openingLine,
+      outroMessage: config.closingBehavior || config.outroMessage,
+      systemPrompt: config.systemPrompt,
+      agentVariables,
+      webhookUrl: sarvamWebhookUrl()
+    });
+    return await callRepository.createCall({
+      externalCallId: result.providerCallId,
+      campaignId: null,
+      // Standalone test call
+      agentId: agentVersion.agentId,
+      agentVersionId: agentVersion.id,
+      leadId: lead.id,
+      phoneNumberId: phoneNumber.id,
+      status: "initiated"
+    });
+  }
+  async fetchTranscriptForCall(callId) {
+    const call = await callRepository.getCallById(callId);
+    if (!call) {
+      throw new Error(`Call record not found: ${callId}`);
+    }
+    let lookupId = call.extractedVariables?._sarvam_interaction_id || call.externalCallId;
+    const transcriptData = await backendSarvamProvider.fetchCallTranscript(lookupId, void 0, call.startedAt);
+    if (transcriptData) {
+      const rawMessages = transcriptData.messages || transcriptData.turns || transcriptData.transcript || (Array.isArray(transcriptData) ? transcriptData : []);
+      const formattedTranscript = rawMessages.map((msg, index) => ({
+        id: `t_${index + 1}`,
+        speaker: msg.role === "assistant" || msg.role === "agent" || msg.speaker === "agent" ? "agent" : "lead",
+        text: msg.content || msg.text || msg.en_text || msg.indic_text || "",
+        timestampSeconds: msg.timestampSeconds || (index + 1) * 4
+      }));
+      const rawVars = transcriptData.extracted_variables || transcriptData.agent_variables || {};
+      const durationSecs = Math.round(transcriptData.duration ?? transcriptData.duration_in_seconds ?? call.durationSeconds ?? 0);
+      const durationMins = Number((durationSecs / 60).toFixed(2));
+      const providerCost = Number((durationMins * 0.05).toFixed(3));
+      const platformCost = Number((durationMins * 0.08).toFixed(3));
+      const cleanedRawVars = {};
+      for (const [k, v] of Object.entries(rawVars)) {
+        if (v !== "" && v !== null && v !== void 0 && !String(v).startsWith("<")) {
+          cleanedRawVars[k] = v;
+        }
+      }
+      let outcome = call.outcome || "successful_contact";
+      if (durationSecs === 0) {
+        outcome = "unreachable";
+      } else if (cleanedRawVars.interest_level === "interested") {
+        outcome = cleanedRawVars.follow_up_preference === "callback" ? "callback_requested" : "successful_contact";
+      } else if (cleanedRawVars.interest_level === "not_interested") {
+        outcome = "not_interested";
+      } else if (cleanedRawVars.verification_status === "incomplete" && transcriptData.goal_overall_status === "failed") {
+        outcome = "not_interested";
+      } else if (durationSecs > 0) {
+        outcome = "successful_contact";
+      }
+      const status = durationSecs > 0 || formattedTranscript.length > 0 ? "completed" : outcome === "unreachable" ? "failed" : "completed";
+      const finalTranscript = formattedTranscript.length > 0 ? formattedTranscript : Array.isArray(call.transcript) && call.transcript.length > 0 ? call.transcript : [];
+      const extractedVars = {
+        ...call.extractedVariables || {},
+        ...cleanedRawVars,
+        ...transcriptData.real_interaction_id ? { _sarvam_interaction_id: transcriptData.real_interaction_id } : {}
+      };
+      const callForAnalytics = {
+        ...call,
+        status,
+        outcome,
+        durationSeconds: durationSecs,
+        transcript: finalTranscript,
+        extractedVariables: extractedVars
+      };
+      const intelligence = callAnalyticsService.analyzeCall(callForAnalytics);
+      extractedVars.intelligence = intelligence;
+      await prisma_default.call.update({
+        where: { id: call.id },
+        data: {
+          status,
+          outcome,
+          durationSeconds: durationSecs,
+          transcript: finalTranscript,
+          extractedVariables: extractedVars
+        }
+      });
+      if (durationSecs > 0) {
+        try {
+          await prisma_default.usageEvent.create({
+            data: {
+              id: `usg_${Date.now()}_${Math.floor(Math.random() * 1e3)}`,
+              callId: call.id,
+              campaignId: call.campaignId || null,
+              agentId: call.agentId,
+              durationMinutes: durationMins,
+              providerCostUnits: providerCost,
+              platformCostUnits: platformCost,
+              timestamp: /* @__PURE__ */ new Date()
+            }
+          });
+        } catch (e) {
+          console.warn("UsageEvent creation skipped or already exists:", e?.message);
+        }
+      }
+      call.status = status;
+      call.outcome = outcome;
+      call.durationSeconds = durationSecs;
+      call.transcript = formattedTranscript;
+      call.extractedVariables = extractedVars;
+      if (durationSecs > 0 && r2StorageService.isConfigured()) {
+        this.getCallAudio(call.id).catch((err) => {
+          console.warn("[CallService] Proactive R2 background audio archive failed:", err?.message);
+        });
+      }
+    }
+    return { call, transcriptData };
+  }
+  async getCallAudio(callId) {
+    const call = await callRepository.getCallById(callId);
+    if (!call) return null;
+    if (r2StorageService.isConfigured()) {
+      const r2Audio = await r2StorageService.getCallAudio(call.id);
+      if (r2Audio) {
+        return r2Audio;
+      }
+    }
+    let interactionId = call.extractedVariables?._sarvam_interaction_id;
+    if (!interactionId) {
+      if (call.externalCallId && call.externalCallId.includes("/")) {
+        interactionId = call.externalCallId;
+      } else {
+        const resolved = await backendSarvamProvider.resolveInteractionId(call.externalCallId, void 0, call.startedAt);
+        if (resolved) {
+          interactionId = resolved.interactionId;
+          try {
+            await prisma_default.call.update({
+              where: { id: call.id },
+              data: {
+                extractedVariables: {
+                  ...call.extractedVariables || {},
+                  _sarvam_interaction_id: interactionId
+                }
+              }
+            });
+          } catch (e) {
+          }
+        }
+      }
+    }
+    let audioData = interactionId ? await backendSarvamProvider.fetchCallRecording(interactionId) : null;
+    const webhookRecordingUrl = call.extractedVariables?._recording_url;
+    if (!audioData && webhookRecordingUrl && typeof webhookRecordingUrl === "string") {
+      try {
+        const recRes = await fetch(webhookRecordingUrl);
+        if (recRes.ok) {
+          const contentType = recRes.headers.get("content-type") || "audio/wav";
+          const buffer = Buffer.from(await recRes.arrayBuffer());
+          audioData = { buffer, contentType };
+        }
+      } catch (err) {
+        console.warn("[CallService] Failed fetching webhook recording_url:", err?.message);
+      }
+    }
+    if (!audioData) {
+      return null;
+    }
+    if (audioData && r2StorageService.isConfigured()) {
+      await r2StorageService.uploadCallAudio(call.id, audioData.buffer, audioData.contentType).then(async (uploadResult) => {
+        if (uploadResult) {
+          await prisma_default.call.update({
+            where: { id: call.id },
+            data: {
+              extractedVariables: {
+                ...call.extractedVariables || {},
+                _r2_audio_key: uploadResult.key,
+                ...uploadResult.url ? { _r2_audio_url: uploadResult.url } : {}
+              }
+            }
+          }).catch((e) => console.warn("Failed to update call with R2 key:", e?.message));
+        }
+      }).catch((err) => console.warn("R2 background archive failed:", err?.message));
+    }
+    return audioData;
+  }
+  async syncAllPendingCalls() {
+    let syncedCount = 0;
+    try {
+      const interactions = await backendSarvamProvider.fetchInteractions({ limit: 30 });
+      if (interactions && Array.isArray(interactions.items) && interactions.items.length > 0) {
+        const [firstAgent, allLeads, firstPhone] = await Promise.all([
+          prisma_default.agent.findFirst(),
+          prisma_default.lead.findMany(),
+          prisma_default.phoneNumber.findFirst()
+        ]);
+        const normalizeDigits = (p) => (p || "").replace(/\D/g, "").slice(-10);
+        for (const item of interactions.items) {
+          const interactionId = item.interaction_id;
+          const jobId = item.job_id;
+          const attemptId = item.attempt_id;
+          const rawVars = item.agent_variables || {};
+          const callDate = item.start_datetime ? new Date(item.start_datetime) : /* @__PURE__ */ new Date();
+          const itemDigits = normalizeDigits(item.user_phone_number || item.to_phone_number || item.phone_number);
+          const varName = (rawVars.user_name || "").trim().toLowerCase();
+          const matchedLead = (itemDigits ? allLeads.find((l) => normalizeDigits(l.phone) === itemDigits) : void 0) || (varName ? allLeads.find((l) => l.name.trim().toLowerCase() === varName) : void 0) || allLeads[0];
+          const existing = await prisma_default.call.findFirst({
+            where: {
+              OR: [
+                { externalCallId: interactionId },
+                ...jobId ? [{ externalCallId: jobId }] : [],
+                ...attemptId ? [{ externalCallId: attemptId }] : []
+              ]
+            }
+          });
+          const pendingMatch = !existing && matchedLead ? await prisma_default.call.findFirst({
+            where: {
+              leadId: matchedLead.id,
+              status: "initiated",
+              durationSeconds: 0,
+              startedAt: {
+                gte: new Date(callDate.getTime() - 5 * 60 * 1e3),
+                lte: new Date(callDate.getTime() + 5 * 60 * 1e3)
+              }
+            },
+            orderBy: { startedAt: "desc" }
+          }) : null;
+          if (!existing) {
+            const durationSecs = Math.round(item.duration_in_seconds || 0);
+            let outcome = "successful_contact";
+            if (item.goal_overall_status === "failed" || durationSecs < 5) {
+              outcome = "unreachable";
+            } else if (rawVars.follow_up_preference === "callback" || rawVars.screening_status === "callback_requested") {
+              outcome = "callback_requested";
+            } else if (rawVars.interest_level === "not_interested") {
+              outcome = "not_interested";
+            }
+            const targetCall = pendingMatch ? await prisma_default.call.update({
+              where: { id: pendingMatch.id },
+              data: {
+                externalCallId: interactionId,
+                status: "completed",
+                outcome,
+                durationSeconds: durationSecs,
+                endedAt: item.end_datetime ? new Date(item.end_datetime) : new Date(callDate.getTime() + durationSecs * 1e3),
+                extractedVariables: {
+                  ...rawVars,
+                  _sarvam_interaction_id: interactionId
+                }
+              }
+            }) : await prisma_default.call.create({
+              data: {
+                id: `call_${Date.now()}_${Math.floor(Math.random() * 1e3)}`,
+                externalCallId: interactionId,
+                agentId: firstAgent?.id || "ag_default",
+                agentVersionId: firstAgent?.currentVersionId || "agv_default",
+                leadId: matchedLead?.id || "lead_default",
+                phoneNumberId: firstPhone?.id || "pn_default",
+                status: "completed",
+                outcome,
+                durationSeconds: durationSecs,
+                startedAt: callDate,
+                endedAt: item.end_datetime ? new Date(item.end_datetime) : new Date(callDate.getTime() + durationSecs * 1e3),
+                transcript: [],
+                extractedVariables: {
+                  ...rawVars,
+                  _sarvam_interaction_id: interactionId
+                }
+              }
+            });
+            try {
+              await this.fetchTranscriptForCall(targetCall.id);
+              syncedCount++;
+            } catch (err) {
+              console.warn("[CallService] Error fetching transcript for newly imported call:", err?.message);
+            }
+          }
+        }
+      }
+    } catch (err) {
+      console.warn("[CallService] Direct Sarvam interactions discovery skipped:", err?.message);
+    }
+    const pendingCalls = await prisma_default.call.findMany({
+      where: {
+        OR: [
+          { durationSeconds: 0 },
+          { status: "initiated" }
+        ]
+      },
+      orderBy: { startedAt: "desc" },
+      take: 20
+    });
+    for (const call of pendingCalls) {
+      try {
+        const res = await this.fetchTranscriptForCall(call.id);
+        if (res?.call && res.call.durationSeconds > 0) {
+          syncedCount++;
+        }
+      } catch (err) {
+        console.warn(`[CallService] Batch sync skipped for call ${call.id}:`, err?.message);
+      }
+    }
+    const calls = await this.getCalls();
+    return { syncedCount, calls };
+  }
+};
+var serverCallService = new ServerCallService();
+
+// backend/src/services/webhookService.ts
+var HOUR = 36e5;
+var real = (v) => typeof v === "string" && /^NO_[A-Z_]+$/.test(v) ? null : v ?? null;
+var utc = (v) => v ? /(Z|[+-]\d\d:?\d\d)$/.test(v) ? v : `${v}Z` : null;
+function fromInstantResult(p) {
+  if (!p?.attempt_id || p.connectivity_status || typeof p.status !== "string") return p;
+  return {
+    ...p,
+    interaction_id: real(p.interaction_id),
+    connectivity_status: p.status,
+    start_datetime: utc(p.start_datetime),
+    end_datetime: utc(p.end_datetime),
+    agent_phone_number: p.channel_info?.agent_phone_number,
+    metadata: p.webhook_config?.metadata ?? p.metadata
+  };
+}
+function fromAttempt(a, now = Date.now()) {
+  const status = a.connectivity_status;
+  if (!["connected", "busy", "no_answer", "failed"].includes(status)) return null;
+  const end = utc(a.end_datetime);
+  if (status === "connected" && (!end || now - Date.parse(end) < 2 * 6e4)) return null;
+  return {
+    attempt_id: a.attempt_id,
+    interaction_id: real(a.interaction_id),
+    connectivity_status: status,
+    failure_reason: real(a.failure_reason),
+    ended_by: real(a.ended_by),
+    duration: a.duration_in_seconds,
+    start_datetime: utc(a.start_datetime || a.attempted_at),
+    end_datetime: end,
+    final_agent_variables: a.agent_variables
+  };
+}
+var ServerWebhookService = class {
+  async getWebhookEvents() {
+    return webhookRepository.getWebhookEvents();
+  }
+  async processSarvamWebhook(payload) {
+    if (payload && payload.attempt_id) {
+      const done = await this.processSarvamCallEnd(payload);
+      return { receivedEventId: done.callId, externalId: done.dedupKey, status: "processed", processedAt: (/* @__PURE__ */ new Date()).toISOString() };
+    }
+    return webhookRepository.processSarvamWebhook(payload);
+  }
+  /**
+   * Asks Sarvam how our unfinished campaign calls went, so results arrive even when Sarvam can't reach us.
+   * Runs on every scheduler tick. Only reads from Sarvam.
+   */
+  async collectResults() {
+    const since = new Date(Date.now() - 72 * HOUR);
+    const waiting = await prisma_default.call.findMany({
+      where: { campaignId: { not: null }, endedAt: null, startedAt: { gte: since } },
+      orderBy: { startedAt: "asc" }
+    });
+    if (!waiting.length) return 0;
+    const attempts = await backendSarvamProvider.fetchAttempts(since);
+    if (!attempts) return 0;
+    let collected = 0;
+    for (const call of waiting) {
+      if (collected >= 20) break;
+      try {
+        const attempt = attempts.find((a) => a.attempt_id === call.externalCallId);
+        const result = attempt ? fromAttempt(attempt) : Date.now() - call.startedAt.getTime() > 24 * HOUR ? { attempt_id: call.externalCallId, connectivity_status: "failed", failure_reason: "Sarvam has no record of this call", start_datetime: call.startedAt.toISOString() } : null;
+        if (!result) continue;
+        if (result.interaction_id) {
+          const t = await backendSarvamProvider.fetchCallTranscript(result.interaction_id);
+          result.interaction_transcript = (t?.messages || []).map((m) => ({ role: m.role, en_text: m.content || m.en_text || "" }));
+        }
+        await this.processSarvamCallEnd(result);
+        collected++;
+      } catch (err) {
+        console.warn(`[Results] Could not collect call ${call.id}:`, err?.message);
+      }
+    }
+    return collected;
+  }
+  async processSarvamCallEnd(raw) {
+    const payload = fromInstantResult(raw);
+    const result = await webhookRepository.processSarvamCallEnd(payload);
+    if (Number(payload.duration) > 0 && r2StorageService.isConfigured()) {
+      await serverCallService.getCallAudio(result.callId).catch(
+        (err) => console.warn("[Sarvam Call-End Webhook] Could not archive the audio yet:", err?.message)
+      );
+    }
+    return result;
+  }
+  async reprocessEvent(eventId) {
+    return webhookRepository.reprocessEvent(eventId);
+  }
+};
+var serverWebhookService = new ServerWebhookService();
+
 // backend/src/services/callSchedulerService.ts
 function buildLeadAgentVariables(lead) {
   const meta = lead.metadata || {};
@@ -2969,6 +4211,9 @@ var CallSchedulerService = class {
     const startTime = Date.now();
     const windowInfo = this.getCallingWindowInfo();
     try {
+      if (!isDryRun && !options?.leadId) {
+        await serverWebhookService.collectResults().catch((err) => console.warn("[Results] Collecting failed:", err?.message));
+      }
       if (!windowInfo.isOpen && !options?.forceIgnoreWindow) {
         console.log(`[Dynamic Scheduler] Calling window closed (${windowInfo.currentISTTime}, ${windowInfo.dayOfWeek}). Dispatches paused until ${windowInfo.nextWindowStart}.`);
         return {
@@ -4086,547 +5331,6 @@ campaignRoutes.get("/:id/monitor", async (req, res) => {
 
 // backend/src/routes/callRoutes.ts
 import { Router as Router4 } from "express";
-
-// backend/src/services/r2StorageService.ts
-import {
-  S3Client,
-  PutObjectCommand,
-  GetObjectCommand,
-  HeadObjectCommand
-} from "@aws-sdk/client-s3";
-var R2StorageService = class {
-  client = null;
-  bucketName = "";
-  publicUrl;
-  constructor(config) {
-    this.initialize(config);
-  }
-  initialize(config) {
-    const clean = (val) => (val || "").replace(/^\uFEFF/, "").trim();
-    const accountId = clean(config?.accountId || process.env.R2_ACCOUNT_ID || process.env.CLOUDFLARE_R2_ACCOUNT_ID);
-    const accessKeyId = clean(config?.accessKeyId || process.env.R2_ACCESS_KEY_ID || process.env.CLOUDFLARE_R2_ACCESS_KEY_ID);
-    const secretAccessKey = clean(config?.secretAccessKey || process.env.R2_SECRET_ACCESS_KEY || process.env.CLOUDFLARE_R2_SECRET_ACCESS_KEY);
-    this.bucketName = clean(config?.bucketName || process.env.R2_BUCKET_NAME || process.env.CLOUDFLARE_R2_BUCKET_NAME);
-    const rawPublicUrl = config?.publicUrl || process.env.R2_PUBLIC_URL || process.env.CLOUDFLARE_R2_PUBLIC_URL;
-    this.publicUrl = rawPublicUrl ? clean(rawPublicUrl) : void 0;
-    if (accountId && accessKeyId && secretAccessKey && this.bucketName) {
-      try {
-        this.client = new S3Client({
-          region: "auto",
-          endpoint: `https://${accountId}.r2.cloudflarestorage.com`,
-          credentials: {
-            accessKeyId,
-            secretAccessKey
-          }
-        });
-        console.log(`[R2 Storage Service] Initialized Cloudflare R2 client for bucket: "${this.bucketName}"`);
-      } catch (err) {
-        console.error("[R2 Storage Service] Failed to initialize S3Client:", err?.message);
-        this.client = null;
-      }
-    } else {
-      this.client = null;
-    }
-  }
-  isConfigured() {
-    return this.client !== null && Boolean(this.bucketName);
-  }
-  getStorageStatus() {
-    return {
-      enabled: this.isConfigured(),
-      bucketName: this.bucketName || null,
-      provider: "Cloudflare R2 (S3 API)",
-      hasPublicUrl: Boolean(this.publicUrl)
-    };
-  }
-  /**
-   * Uploads call audio recording buffer to Cloudflare R2
-   */
-  async uploadCallAudio(callId, audioBuffer, contentType = "audio/wav") {
-    if (!this.client || !this.bucketName) {
-      return null;
-    }
-    const key = `recordings/${callId}.wav`;
-    try {
-      console.log(`[R2 Storage Service] Archiving call audio to Cloudflare R2: s3://${this.bucketName}/${key} (${audioBuffer.length} bytes)...`);
-      await this.client.send(
-        new PutObjectCommand({
-          Bucket: this.bucketName,
-          Key: key,
-          Body: audioBuffer,
-          ContentType: contentType,
-          Metadata: {
-            callId,
-            archivedAt: (/* @__PURE__ */ new Date()).toISOString()
-          }
-        })
-      );
-      const publicUrl = this.publicUrl ? `${this.publicUrl.replace(/\/$/, "")}/${key}` : void 0;
-      console.log(`[R2 Storage Service] Successfully archived call audio to R2: ${key}`);
-      return { key, url: publicUrl };
-    } catch (err) {
-      console.error(`[R2 Storage Service] Failed to upload audio to R2 for call ${callId}:`, err?.message);
-      return null;
-    }
-  }
-  /**
-   * Retrieves call audio from Cloudflare R2
-   */
-  async getCallAudio(callId) {
-    if (!this.client || !this.bucketName) {
-      return null;
-    }
-    const key = `recordings/${callId}.wav`;
-    try {
-      const response = await this.client.send(
-        new GetObjectCommand({
-          Bucket: this.bucketName,
-          Key: key
-        })
-      );
-      if (!response.Body) {
-        return null;
-      }
-      const stream = response.Body;
-      const chunks = [];
-      for await (const chunk of stream) {
-        chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
-      }
-      const buffer = Buffer.concat(chunks);
-      const contentType = response.ContentType || "audio/wav";
-      console.log(`[R2 Storage Service] Served call recording directly from Cloudflare R2 for call: ${callId}`);
-      return { buffer, contentType };
-    } catch (err) {
-      if (err.name === "NoSuchKey" || err.$metadata?.httpStatusCode === 404) {
-        return null;
-      }
-      console.warn(`[R2 Storage Service] Error reading audio for call ${callId} from R2:`, err?.message);
-      return null;
-    }
-  }
-  /**
-   * Checks if audio recording already exists in Cloudflare R2
-   */
-  async hasCallAudio(callId) {
-    if (!this.client || !this.bucketName) {
-      return false;
-    }
-    const key = `recordings/${callId}.wav`;
-    try {
-      await this.client.send(
-        new HeadObjectCommand({
-          Bucket: this.bucketName,
-          Key: key
-        })
-      );
-      return true;
-    } catch {
-      return false;
-    }
-  }
-};
-var r2StorageService = new R2StorageService();
-
-// backend/src/services/callService.ts
-function sarvamWebhookUrl() {
-  const url = new URL(process.env.SARVAM_WEBHOOK_URL || "https://fluid-live-calling-agent.vercel.app/api/webhooks/sarvam");
-  if (process.env.SARVAM_WEBHOOK_SECRET) url.searchParams.set("secret", process.env.SARVAM_WEBHOOK_SECRET);
-  return url.toString();
-}
-var ServerCallService = class {
-  async getCalls(options = {}) {
-    const calls = await callRepository.getCalls(options);
-    return calls.map((call) => {
-      call.extractedVariables = {
-        ...call.extractedVariables || {},
-        intelligence: callAnalyticsService.analyzeCall(call)
-      };
-      return call;
-    });
-  }
-  async getCallById(id) {
-    const call = await callRepository.getCallById(id);
-    if (call) {
-      call.extractedVariables = {
-        ...call.extractedVariables || {},
-        intelligence: callAnalyticsService.analyzeCall(call)
-      };
-    }
-    return call;
-  }
-  async auditCallIntelligence(callId) {
-    const call = await callRepository.getCallById(callId);
-    if (!call) {
-      throw new Error("Call record not found");
-    }
-    const intelligence = callAnalyticsService.analyzeCall(call);
-    const updatedExtracted = {
-      ...call.extractedVariables || {},
-      intelligence
-    };
-    await prisma_default.call.update({
-      where: { id: call.id },
-      data: {
-        extractedVariables: updatedExtracted
-      }
-    });
-    call.extractedVariables = updatedExtracted;
-    return call;
-  }
-  async initiateTestCall(dto) {
-    if (!dto.agentVersionId || !dto.phoneNumberId || !dto.toPhoneNumber) {
-      throw new Error("agentVersionId, phoneNumberId, and toPhoneNumber are required.");
-    }
-    const agentVersion = await prisma_default.agentVersion.findUnique({
-      where: { id: dto.agentVersionId },
-      include: { agent: true }
-    });
-    if (!agentVersion) {
-      throw new Error(`AgentVersion not found: ${dto.agentVersionId}`);
-    }
-    const phoneNumber = await prisma_default.phoneNumber.findUnique({
-      where: { id: dto.phoneNumberId }
-    });
-    if (!phoneNumber) {
-      throw new Error(`PhoneNumber not found: ${dto.phoneNumberId}`);
-    }
-    if (agentVersion.agent.businessId && phoneNumber.businessId && agentVersion.agent.businessId !== phoneNumber.businessId) {
-      throw new Error(`Tenant authorization failed: Agent business (${agentVersion.agent.businessId}) does not match PhoneNumber business (${phoneNumber.businessId}).`);
-    }
-    let leadId = dto.leadId;
-    if (!leadId) {
-      const firstLead = await prisma_default.lead.findFirst();
-      if (!firstLead) throw new Error("No lead available to initiate test call.");
-      leadId = firstLead.id;
-    }
-    const lead = await prisma_default.lead.findUnique({ where: { id: leadId } });
-    if (!lead) {
-      throw new Error(`Lead not found: ${leadId}`);
-    }
-    if (lead.doNotCall) {
-      throw new Error(`Lead ${lead.name} is marked Do Not Call (DNC): ${lead.dncReason || "Opted out"}`);
-    }
-    const mapping = await backendSarvamProvider.syncAgentConfig(
-      agentVersion.agentId,
-      agentVersion.id,
-      agentVersion.config
-    );
-    const config = agentVersion.config || {};
-    const agentVariables = buildLeadAgentVariables({
-      name: dto.userName || lead.name,
-      metadata: lead.metadata
-    });
-    const result = await backendSarvamProvider.initiateOutboundCall({
-      agentVersionId: agentVersion.id,
-      sarvamAgentId: config.sarvamAppId || mapping.sarvamAgentId,
-      connectionId: config.sarvamConnectionId || phoneNumber.providerId || void 0,
-      fromPhoneNumber: phoneNumber.phoneNumber,
-      toPhoneNumber: dto.toPhoneNumber,
-      leadId: lead.id,
-      userName: dto.userName || lead.name,
-      initialBotMessage: config.firstGreeting || config.openingLine,
-      outroMessage: config.closingBehavior || config.outroMessage,
-      systemPrompt: config.systemPrompt,
-      agentVariables,
-      webhookUrl: sarvamWebhookUrl()
-    });
-    return await callRepository.createCall({
-      externalCallId: result.providerCallId,
-      campaignId: null,
-      // Standalone test call
-      agentId: agentVersion.agentId,
-      agentVersionId: agentVersion.id,
-      leadId: lead.id,
-      phoneNumberId: phoneNumber.id,
-      status: "initiated"
-    });
-  }
-  async fetchTranscriptForCall(callId) {
-    const call = await callRepository.getCallById(callId);
-    if (!call) {
-      throw new Error(`Call record not found: ${callId}`);
-    }
-    let lookupId = call.extractedVariables?._sarvam_interaction_id || call.externalCallId;
-    const transcriptData = await backendSarvamProvider.fetchCallTranscript(lookupId, void 0, call.startedAt);
-    if (transcriptData) {
-      const rawMessages = transcriptData.messages || transcriptData.turns || transcriptData.transcript || (Array.isArray(transcriptData) ? transcriptData : []);
-      const formattedTranscript = rawMessages.map((msg, index) => ({
-        id: `t_${index + 1}`,
-        speaker: msg.role === "assistant" || msg.role === "agent" || msg.speaker === "agent" ? "agent" : "lead",
-        text: msg.content || msg.text || msg.en_text || msg.indic_text || "",
-        timestampSeconds: msg.timestampSeconds || (index + 1) * 4
-      }));
-      const rawVars = transcriptData.extracted_variables || transcriptData.agent_variables || {};
-      const durationSecs = Math.round(transcriptData.duration ?? transcriptData.duration_in_seconds ?? call.durationSeconds ?? 0);
-      const durationMins = Number((durationSecs / 60).toFixed(2));
-      const providerCost = Number((durationMins * 0.05).toFixed(3));
-      const platformCost = Number((durationMins * 0.08).toFixed(3));
-      const cleanedRawVars = {};
-      for (const [k, v] of Object.entries(rawVars)) {
-        if (v !== "" && v !== null && v !== void 0 && !String(v).startsWith("<")) {
-          cleanedRawVars[k] = v;
-        }
-      }
-      let outcome = call.outcome || "successful_contact";
-      if (durationSecs === 0) {
-        outcome = "unreachable";
-      } else if (cleanedRawVars.interest_level === "interested") {
-        outcome = cleanedRawVars.follow_up_preference === "callback" ? "callback_requested" : "successful_contact";
-      } else if (cleanedRawVars.interest_level === "not_interested") {
-        outcome = "not_interested";
-      } else if (cleanedRawVars.verification_status === "incomplete" && transcriptData.goal_overall_status === "failed") {
-        outcome = "not_interested";
-      } else if (durationSecs > 0) {
-        outcome = "successful_contact";
-      }
-      const status = durationSecs > 0 || formattedTranscript.length > 0 ? "completed" : outcome === "unreachable" ? "failed" : "completed";
-      const finalTranscript = formattedTranscript.length > 0 ? formattedTranscript : Array.isArray(call.transcript) && call.transcript.length > 0 ? call.transcript : [];
-      const extractedVars = {
-        ...call.extractedVariables || {},
-        ...cleanedRawVars,
-        ...transcriptData.real_interaction_id ? { _sarvam_interaction_id: transcriptData.real_interaction_id } : {}
-      };
-      const callForAnalytics = {
-        ...call,
-        status,
-        outcome,
-        durationSeconds: durationSecs,
-        transcript: finalTranscript,
-        extractedVariables: extractedVars
-      };
-      const intelligence = callAnalyticsService.analyzeCall(callForAnalytics);
-      extractedVars.intelligence = intelligence;
-      await prisma_default.call.update({
-        where: { id: call.id },
-        data: {
-          status,
-          outcome,
-          durationSeconds: durationSecs,
-          transcript: finalTranscript,
-          extractedVariables: extractedVars
-        }
-      });
-      if (durationSecs > 0) {
-        try {
-          await prisma_default.usageEvent.create({
-            data: {
-              id: `usg_${Date.now()}_${Math.floor(Math.random() * 1e3)}`,
-              callId: call.id,
-              campaignId: call.campaignId || null,
-              agentId: call.agentId,
-              durationMinutes: durationMins,
-              providerCostUnits: providerCost,
-              platformCostUnits: platformCost,
-              timestamp: /* @__PURE__ */ new Date()
-            }
-          });
-        } catch (e) {
-          console.warn("UsageEvent creation skipped or already exists:", e?.message);
-        }
-      }
-      call.status = status;
-      call.outcome = outcome;
-      call.durationSeconds = durationSecs;
-      call.transcript = formattedTranscript;
-      call.extractedVariables = extractedVars;
-      if (durationSecs > 0 && r2StorageService.isConfigured()) {
-        this.getCallAudio(call.id).catch((err) => {
-          console.warn("[CallService] Proactive R2 background audio archive failed:", err?.message);
-        });
-      }
-    }
-    return { call, transcriptData };
-  }
-  async getCallAudio(callId) {
-    const call = await callRepository.getCallById(callId);
-    if (!call) return null;
-    if (r2StorageService.isConfigured()) {
-      const r2Audio = await r2StorageService.getCallAudio(call.id);
-      if (r2Audio) {
-        return r2Audio;
-      }
-    }
-    let interactionId = call.extractedVariables?._sarvam_interaction_id;
-    if (!interactionId) {
-      if (call.externalCallId && call.externalCallId.includes("/")) {
-        interactionId = call.externalCallId;
-      } else {
-        const resolved = await backendSarvamProvider.resolveInteractionId(call.externalCallId, void 0, call.startedAt);
-        if (resolved) {
-          interactionId = resolved.interactionId;
-          try {
-            await prisma_default.call.update({
-              where: { id: call.id },
-              data: {
-                extractedVariables: {
-                  ...call.extractedVariables || {},
-                  _sarvam_interaction_id: interactionId
-                }
-              }
-            });
-          } catch (e) {
-          }
-        }
-      }
-    }
-    let audioData = interactionId ? await backendSarvamProvider.fetchCallRecording(interactionId) : null;
-    const webhookRecordingUrl = call.extractedVariables?._recording_url;
-    if (!audioData && webhookRecordingUrl && typeof webhookRecordingUrl === "string") {
-      try {
-        const recRes = await fetch(webhookRecordingUrl);
-        if (recRes.ok) {
-          const contentType = recRes.headers.get("content-type") || "audio/wav";
-          const buffer = Buffer.from(await recRes.arrayBuffer());
-          audioData = { buffer, contentType };
-        }
-      } catch (err) {
-        console.warn("[CallService] Failed fetching webhook recording_url:", err?.message);
-      }
-    }
-    if (!audioData) {
-      return null;
-    }
-    if (audioData && r2StorageService.isConfigured()) {
-      await r2StorageService.uploadCallAudio(call.id, audioData.buffer, audioData.contentType).then(async (uploadResult) => {
-        if (uploadResult) {
-          await prisma_default.call.update({
-            where: { id: call.id },
-            data: {
-              extractedVariables: {
-                ...call.extractedVariables || {},
-                _r2_audio_key: uploadResult.key,
-                ...uploadResult.url ? { _r2_audio_url: uploadResult.url } : {}
-              }
-            }
-          }).catch((e) => console.warn("Failed to update call with R2 key:", e?.message));
-        }
-      }).catch((err) => console.warn("R2 background archive failed:", err?.message));
-    }
-    return audioData;
-  }
-  async syncAllPendingCalls() {
-    let syncedCount = 0;
-    try {
-      const interactions = await backendSarvamProvider.fetchInteractions({ limit: 30 });
-      if (interactions && Array.isArray(interactions.items) && interactions.items.length > 0) {
-        const [firstAgent, allLeads, firstPhone] = await Promise.all([
-          prisma_default.agent.findFirst(),
-          prisma_default.lead.findMany(),
-          prisma_default.phoneNumber.findFirst()
-        ]);
-        const normalizeDigits = (p) => (p || "").replace(/\D/g, "").slice(-10);
-        for (const item of interactions.items) {
-          const interactionId = item.interaction_id;
-          const jobId = item.job_id;
-          const attemptId = item.attempt_id;
-          const rawVars = item.agent_variables || {};
-          const callDate = item.start_datetime ? new Date(item.start_datetime) : /* @__PURE__ */ new Date();
-          const itemDigits = normalizeDigits(item.user_phone_number || item.to_phone_number || item.phone_number);
-          const varName = (rawVars.user_name || "").trim().toLowerCase();
-          const matchedLead = (itemDigits ? allLeads.find((l) => normalizeDigits(l.phone) === itemDigits) : void 0) || (varName ? allLeads.find((l) => l.name.trim().toLowerCase() === varName) : void 0) || allLeads[0];
-          const existing = await prisma_default.call.findFirst({
-            where: {
-              OR: [
-                { externalCallId: interactionId },
-                ...jobId ? [{ externalCallId: jobId }] : [],
-                ...attemptId ? [{ externalCallId: attemptId }] : []
-              ]
-            }
-          });
-          const pendingMatch = !existing && matchedLead ? await prisma_default.call.findFirst({
-            where: {
-              leadId: matchedLead.id,
-              status: "initiated",
-              durationSeconds: 0,
-              startedAt: {
-                gte: new Date(callDate.getTime() - 5 * 60 * 1e3),
-                lte: new Date(callDate.getTime() + 5 * 60 * 1e3)
-              }
-            },
-            orderBy: { startedAt: "desc" }
-          }) : null;
-          if (!existing) {
-            const durationSecs = Math.round(item.duration_in_seconds || 0);
-            let outcome = "successful_contact";
-            if (item.goal_overall_status === "failed" || durationSecs < 5) {
-              outcome = "unreachable";
-            } else if (rawVars.follow_up_preference === "callback" || rawVars.screening_status === "callback_requested") {
-              outcome = "callback_requested";
-            } else if (rawVars.interest_level === "not_interested") {
-              outcome = "not_interested";
-            }
-            const targetCall = pendingMatch ? await prisma_default.call.update({
-              where: { id: pendingMatch.id },
-              data: {
-                externalCallId: interactionId,
-                status: "completed",
-                outcome,
-                durationSeconds: durationSecs,
-                endedAt: item.end_datetime ? new Date(item.end_datetime) : new Date(callDate.getTime() + durationSecs * 1e3),
-                extractedVariables: {
-                  ...rawVars,
-                  _sarvam_interaction_id: interactionId
-                }
-              }
-            }) : await prisma_default.call.create({
-              data: {
-                id: `call_${Date.now()}_${Math.floor(Math.random() * 1e3)}`,
-                externalCallId: interactionId,
-                agentId: firstAgent?.id || "ag_default",
-                agentVersionId: firstAgent?.currentVersionId || "agv_default",
-                leadId: matchedLead?.id || "lead_default",
-                phoneNumberId: firstPhone?.id || "pn_default",
-                status: "completed",
-                outcome,
-                durationSeconds: durationSecs,
-                startedAt: callDate,
-                endedAt: item.end_datetime ? new Date(item.end_datetime) : new Date(callDate.getTime() + durationSecs * 1e3),
-                transcript: [],
-                extractedVariables: {
-                  ...rawVars,
-                  _sarvam_interaction_id: interactionId
-                }
-              }
-            });
-            try {
-              await this.fetchTranscriptForCall(targetCall.id);
-              syncedCount++;
-            } catch (err) {
-              console.warn("[CallService] Error fetching transcript for newly imported call:", err?.message);
-            }
-          }
-        }
-      }
-    } catch (err) {
-      console.warn("[CallService] Direct Sarvam interactions discovery skipped:", err?.message);
-    }
-    const pendingCalls = await prisma_default.call.findMany({
-      where: {
-        OR: [
-          { durationSeconds: 0 },
-          { status: "initiated" }
-        ]
-      },
-      orderBy: { startedAt: "desc" },
-      take: 20
-    });
-    for (const call of pendingCalls) {
-      try {
-        const res = await this.fetchTranscriptForCall(call.id);
-        if (res?.call && res.call.durationSeconds > 0) {
-          syncedCount++;
-        }
-      } catch (err) {
-        console.warn(`[CallService] Batch sync skipped for call ${call.id}:`, err?.message);
-      }
-    }
-    const calls = await this.getCalls();
-    return { syncedCount, calls };
-  }
-};
-var serverCallService = new ServerCallService();
-
-// backend/src/routes/callRoutes.ts
 var callRoutes = Router4();
 callRoutes.get("/storage/status", (req, res) => {
   res.json({
@@ -5587,625 +6291,6 @@ dashboardRoutes.get("/business", async (req, res) => {
 // backend/src/routes/webhookRoutes.ts
 import { Router as Router9 } from "express";
 import { waitUntil } from "@vercel/functions";
-
-// backend/src/repositories/webhookRepository.ts
-function outboundHeaders(provider) {
-  const headers = { "Content-Type": "application/json" };
-  if (provider === "ats_outbound" && process.env.ATS_WEBHOOK_SECRET) {
-    headers["x-webhook-secret"] = process.env.ATS_WEBHOOK_SECRET;
-  }
-  return headers;
-}
-var WebhookRepository = class {
-  /**
-   * Moves a lead's campaign queue entry on after a call ends: completed, callback,
-   * retry (snapped into the calling window) or exhausted. Shared by both Sarvam receivers.
-   */
-  async updateQueueAfterCall(db, p) {
-    const cmpLead = await db.campaignLead.findUnique({
-      where: { campaignId_leadId: { campaignId: p.campaignId, leadId: p.leadId } }
-    });
-    if (!cmpLead) return null;
-    const { maxAttempts } = await callSchedulerService.loadPolicyFromDb();
-    const attemptCount = cmpLead.status === "calling" ? cmpLead.attemptCount : cmpLead.attemptCount + 1;
-    const requestedCallback = p.extracted?.callback_time;
-    let nextStatus = p.isCompleted ? "completed" : "retry_scheduled";
-    let nextAttemptAt = null;
-    if (requestedCallback && !isNaN(new Date(requestedCallback).getTime())) {
-      nextStatus = "callback";
-      nextAttemptAt = callSchedulerService.snapToCallingWindow(new Date(requestedCallback));
-    } else if (!p.isCompleted) {
-      if (attemptCount >= maxAttempts) {
-        nextStatus = "exhausted";
-      } else {
-        nextAttemptAt = callSchedulerService.calculateNextAttempt(attemptCount, p.outcome);
-      }
-    }
-    await db.campaignLead.update({
-      where: { id: cmpLead.id },
-      data: {
-        status: nextStatus,
-        attemptCount,
-        lastAttemptAt: p.receivedAt,
-        nextAttemptAt,
-        ...p.isCompleted ? { completedAt: p.receivedAt } : {}
-      }
-    });
-    return { queueStatus: nextStatus, attemptCount, maxAttempts, nextAttemptAt: nextAttemptAt?.toISOString() ?? null };
-  }
-  async getWebhookEvents() {
-    const list = await prisma_default.webhookEvent.findMany({
-      orderBy: { receivedAt: "desc" }
-    });
-    return list.map((e) => ({
-      id: e.id,
-      provider: e.provider,
-      eventType: e.eventType,
-      externalId: e.externalId,
-      payload: e.payload || {},
-      status: e.status,
-      receivedAt: e.receivedAt.toISOString(),
-      error: e.error || void 0
-    }));
-  }
-  async processSarvamWebhook(payload) {
-    const norm = backendSarvamProvider.normalizeWebhookPayload(payload);
-    const receivedAt = /* @__PURE__ */ new Date();
-    const dbEventId = `wh_evt_${Date.now()}_${Math.floor(Math.random() * 1e3)}`;
-    const existingEvent = await prisma_default.webhookEvent.findFirst({
-      where: { externalId: norm.providerEventId, status: "processed" }
-    });
-    if (existingEvent) {
-      await prisma_default.webhookEvent.create({
-        data: {
-          id: dbEventId,
-          provider: "sarvam",
-          eventType: norm.eventType,
-          externalId: `dup_${norm.providerEventId}_${Date.now()}`,
-          payload,
-          status: "processed",
-          receivedAt
-        }
-      });
-      return {
-        receivedEventId: dbEventId,
-        externalId: norm.providerEventId,
-        status: "duplicate_ignored",
-        processedAt: receivedAt.toISOString()
-      };
-    }
-    return await prisma_default.$transaction(async (tx) => {
-      await tx.webhookEvent.create({
-        data: {
-          id: dbEventId,
-          provider: "sarvam",
-          eventType: norm.eventType,
-          externalId: norm.providerEventId,
-          payload,
-          status: "processed",
-          receivedAt,
-          processedAt: receivedAt
-        }
-      });
-      let sideEffectContext = null;
-      let queueInfo = null;
-      const extracted = norm.extractedVariables || {};
-      if (norm.externalCallId && norm.canonicalStatus !== "unknown") {
-        const firstAgent = await tx.agent.findFirst();
-        const firstLead = await tx.lead.findFirst();
-        const firstPhone = await tx.phoneNumber.findFirst();
-        const agentId = norm.agentId || firstAgent?.id || "ag_default";
-        const agentVersionId = norm.agentVersionId || firstAgent?.currentVersionId || "agv_default";
-        const leadId = norm.leadId || firstLead?.id || "lead_default";
-        const phoneNumberId = firstPhone?.id || "phone_default";
-        const campaignId = norm.campaignId || null;
-        let existingCall = await tx.call.findUnique({
-          where: { externalCallId: norm.externalCallId }
-        });
-        if (!existingCall) {
-          existingCall = await tx.call.create({
-            data: {
-              id: `call_${Date.now()}_${Math.floor(Math.random() * 1e3)}`,
-              externalCallId: norm.externalCallId,
-              campaignId,
-              agentId,
-              agentVersionId,
-              leadId,
-              phoneNumberId,
-              status: norm.canonicalStatus,
-              outcome: norm.outcome || (norm.canonicalStatus === "completed" ? "successful_contact" : "unreachable"),
-              durationSeconds: norm.durationSeconds || 0,
-              startedAt: new Date(Date.now() - (norm.durationSeconds || 0) * 1e3),
-              endedAt: norm.canonicalStatus === "completed" || norm.canonicalStatus === "failed" ? receivedAt : null,
-              transcript: norm.transcript || [
-                { id: "t1", speaker: "agent", text: "Hello, calling on behalf of Fluid.Live.", timestampSeconds: 2 },
-                { id: "t2", speaker: "lead", text: "Thank you.", timestampSeconds: 8 }
-              ],
-              extractedVariables: norm.extractedVariables || {}
-            }
-          });
-        } else {
-          existingCall = await tx.call.update({
-            where: { id: existingCall.id },
-            data: {
-              status: norm.canonicalStatus,
-              ...norm.outcome ? { outcome: norm.outcome } : {},
-              ...norm.durationSeconds ? { durationSeconds: norm.durationSeconds } : {},
-              ...norm.canonicalStatus === "completed" || norm.canonicalStatus === "failed" ? { endedAt: receivedAt } : {},
-              ...norm.transcript ? { transcript: norm.transcript } : {},
-              ...norm.extractedVariables ? { extractedVariables: norm.extractedVariables } : {}
-            }
-          });
-        }
-        if ((norm.canonicalStatus === "completed" || norm.canonicalStatus === "in-progress") && norm.durationSeconds > 0) {
-          const existingUsage = await tx.usageEvent.findFirst({
-            where: { callId: existingCall.id }
-          });
-          if (!existingUsage) {
-            const usageId = `usg_${Date.now()}_${Math.floor(Math.random() * 1e3)}`;
-            const durationMinutes = Number(((norm.durationSeconds || 0) / 60).toFixed(2));
-            const newUsage = await tx.usageEvent.create({
-              data: {
-                id: usageId,
-                callId: existingCall.id,
-                campaignId,
-                agentId: existingCall.agentId,
-                durationMinutes,
-                providerCostUnits: norm.providerCostUnits || Number((durationMinutes * 0.05).toFixed(3)),
-                platformCostUnits: norm.platformCostUnits || Number((durationMinutes * 0.08).toFixed(3)),
-                timestamp: receivedAt
-              }
-            });
-            await tx.call.update({
-              where: { id: existingCall.id },
-              data: { usageEventId: newUsage.id }
-            });
-          }
-        }
-        if (campaignId) {
-          await tx.campaign.update({
-            where: { id: campaignId },
-            data: {
-              callsAttempted: { increment: 1 },
-              ...norm.canonicalStatus === "completed" ? { completedCalls: { increment: 1 } } : {},
-              minutesUsed: { increment: Number(((norm.durationSeconds || 0) / 60).toFixed(2)) }
-            }
-          });
-          queueInfo = await this.updateQueueAfterCall(tx, {
-            campaignId,
-            leadId: existingCall.leadId,
-            isCompleted: norm.canonicalStatus === "completed" && norm.outcome !== "unreachable",
-            outcome: norm.outcome || "unreachable",
-            extracted,
-            receivedAt
-          });
-        }
-        if (existingCall) {
-          sideEffectContext = {
-            callId: existingCall.id,
-            leadId: existingCall.leadId,
-            campaignId,
-            status: norm.canonicalStatus,
-            outcome: norm.outcome,
-            extractedVariables: extracted,
-            ...queueInfo || {}
-          };
-          if (extracted.do_not_call === true || extracted.opt_out === true) {
-            await tx.lead.update({
-              where: { id: existingCall.leadId },
-              data: {
-                doNotCall: true,
-                dncReason: "Candidate opted out during AI screening call",
-                dncUpdatedAt: receivedAt
-              }
-            });
-            await tx.campaignLead.updateMany({
-              where: { leadId: existingCall.leadId },
-              data: { status: "dnc_blocked", nextAttemptAt: null }
-            });
-          }
-        }
-      }
-      return {
-        receivedEventId: dbEventId,
-        externalId: norm.providerEventId,
-        status: "processed",
-        processedAt: receivedAt.toISOString(),
-        _sideEffectContext: sideEffectContext
-      };
-    }).then(async (txResult) => {
-      const ctx = txResult._sideEffectContext;
-      delete txResult._sideEffectContext;
-      if (!ctx) return txResult;
-      await this.dispatchPostCallWebhooks(ctx);
-      return txResult;
-    });
-  }
-  async dispatchPostCallWebhooks(ctx) {
-    const lead = await prisma_default.lead.findUnique({ where: { id: ctx.leadId } });
-    if (!lead) return;
-    const call = await prisma_default.call.findUnique({
-      where: { id: ctx.callId },
-      select: { startedAt: true, durationSeconds: true, transcript: true }
-    });
-    const dispatch = async (provider, url, eventType, body) => {
-      if (!url) return;
-      try {
-        const resp = await fetch(url, {
-          method: "POST",
-          headers: outboundHeaders(provider),
-          body: JSON.stringify(body)
-        });
-        if (!resp.ok) {
-          throw new Error(`HTTP ${resp.status}`);
-        }
-      } catch (err) {
-        await prisma_default.webhookEvent.create({
-          data: {
-            provider,
-            eventType,
-            externalId: `dlq_${provider}_${ctx.callId}_${Date.now()}`,
-            payload: body,
-            status: "failed",
-            error: err?.message || "Outbound webhook delivery failed",
-            receivedAt: /* @__PURE__ */ new Date()
-          }
-        });
-      }
-    };
-    await dispatch(
-      "ats_outbound",
-      process.env.ATS_WEBHOOK_URL,
-      "screening.completed",
-      {
-        event: "screening.completed",
-        callId: ctx.callId,
-        campaignId: ctx.campaignId,
-        lead: { id: lead.id, name: lead.name, phone: lead.phone, email: lead.email, metadata: lead.metadata },
-        status: ctx.status,
-        outcome: ctx.outcome,
-        extractedVariables: ctx.extractedVariables,
-        startedAt: call?.startedAt ?? null,
-        durationSeconds: call?.durationSeconds ?? null,
-        transcript: call?.transcript ?? [],
-        queueStatus: ctx.queueStatus ?? null,
-        attemptCount: ctx.attemptCount ?? null,
-        maxAttempts: ctx.maxAttempts ?? null,
-        nextAttemptAt: ctx.nextAttemptAt ?? null
-      }
-    );
-    if (ctx.outcome === "unreachable" || ctx.status === "busy" || ctx.status === "no_answer") {
-      await dispatch(
-        "whatsapp_callback",
-        process.env.WHATSAPP_WEBHOOK_URL,
-        "callback.invite_requested",
-        {
-          event: "callback.invite_requested",
-          leadId: lead.id,
-          name: lead.name,
-          phone: lead.phone,
-          callbackEndpoint: "/api/integrations/callback-slot",
-          availablePresets: ["morning_10_12", "midday_12_2", "afternoon_2_4", "late_afternoon_4_6", "evening_6_8"]
-        }
-      );
-    }
-    if (ctx.extractedVariables?.screening_status === "passed") {
-      await dispatch(
-        "calendar_booking",
-        process.env.CALENDAR_BOOKING_WEBHOOK_URL,
-        "interview.ready_to_book",
-        {
-          event: "interview.ready_to_book",
-          leadId: lead.id,
-          name: lead.name,
-          phone: lead.phone,
-          email: lead.email,
-          role: ctx.extractedVariables?.applied_role || lead.metadata?.applied_role
-        }
-      );
-    }
-  }
-  async reprocessEvent(eventId) {
-    const existing = await prisma_default.webhookEvent.findUnique({ where: { id: eventId } });
-    if (!existing) {
-      throw new Error(`Webhook event not found: ${eventId}`);
-    }
-    if (existing.externalId?.startsWith("dlq_")) {
-      const targetUrlMap = {
-        ats_outbound: process.env.ATS_WEBHOOK_URL,
-        whatsapp_callback: process.env.WHATSAPP_WEBHOOK_URL,
-        calendar_booking: process.env.CALENDAR_BOOKING_WEBHOOK_URL
-      };
-      const targetUrl = targetUrlMap[existing.eventType];
-      if (!targetUrl) {
-        const msg = `Target webhook URL for '${existing.eventType}' is not configured in environment variables`;
-        await prisma_default.webhookEvent.update({ where: { id: eventId }, data: { status: "failed", error: msg } });
-        throw new Error(msg);
-      }
-      const resp = await fetch(targetUrl, {
-        method: "POST",
-        headers: outboundHeaders(existing.provider),
-        body: JSON.stringify(existing.payload || {})
-      });
-      if (!resp.ok) {
-        const msg = `Retry failed with HTTP ${resp.status}`;
-        await prisma_default.webhookEvent.update({ where: { id: eventId }, data: { status: "failed", error: msg } });
-        throw new Error(msg);
-      }
-    } else if (existing.provider === "sarvam") {
-      await this.processSarvamWebhook(existing.payload || {});
-    }
-    const updated = await prisma_default.webhookEvent.update({
-      where: { id: eventId },
-      data: {
-        status: "processed",
-        error: null,
-        receivedAt: /* @__PURE__ */ new Date()
-      }
-    });
-    return {
-      id: updated.id,
-      provider: updated.provider,
-      eventType: updated.eventType,
-      externalId: updated.externalId,
-      payload: updated.payload || {},
-      status: updated.status,
-      receivedAt: updated.receivedAt.toISOString()
-    };
-  }
-  /**
-   * Processes Sarvam post-call end webhook payloads (both OUTBOUND and INBOUND).
-   * Idempotent via interaction_id (or attempt_id for outbound) upserts.
-   */
-  async processSarvamCallEnd(payload) {
-    const isOutbound = Boolean(payload.campaign_id);
-    const isInbound = !isOutbound && Boolean(payload.deployment_id);
-    const direction = isInbound ? "inbound" : "outbound";
-    const interactionId = payload.interaction_id || null;
-    const attemptId = payload.attempt_id || null;
-    const dedupKey = interactionId || (isOutbound ? attemptId : null) || attemptId || payload.deployment_id || null;
-    if (!dedupKey) {
-      throw new Error("Payload must include interaction_id, attempt_id, or deployment_id");
-    }
-    const receivedAt = /* @__PURE__ */ new Date();
-    const connectivityStatus = payload.connectivity_status ?? null;
-    const completionStatus = payload.completion_status ?? null;
-    const initialVars = payload.initial_agent_variables && typeof payload.initial_agent_variables === "object" ? payload.initial_agent_variables : {};
-    const finalVars = payload.final_agent_variables && typeof payload.final_agent_variables === "object" ? payload.final_agent_variables : {};
-    const outputVars = payload.output_agent_variables && typeof payload.output_agent_variables === "object" ? payload.output_agent_variables : {};
-    const mergedVars = {
-      ...initialVars,
-      ...finalVars,
-      ...outputVars
-    };
-    let status = "completed";
-    if (completionStatus === "failed" || connectivityStatus === "failed" || connectivityStatus === "busy" || connectivityStatus === "no_answer") {
-      status = "failed";
-    }
-    let outcome = "successful_contact";
-    if (connectivityStatus === "busy" || connectivityStatus === "no_answer" || connectivityStatus === "failed" || completionStatus === "failed") {
-      outcome = "unreachable";
-    } else if (mergedVars.screening_status === "callback_requested" || mergedVars.follow_up_preference === "callback") {
-      outcome = "callback_requested";
-    } else if (mergedVars.screening_status === "not_interested" || mergedVars.interest_level === "not_interested") {
-      outcome = "not_interested";
-    }
-    const durationSeconds = Math.max(0, Math.round(Number(payload.duration ?? 0) || 0));
-    const startedAt = payload.start_datetime ? new Date(payload.start_datetime) : payload.executed_at ? new Date(payload.executed_at) : new Date(receivedAt.getTime() - durationSeconds * 1e3);
-    const endedAt = payload.end_datetime ? new Date(payload.end_datetime) : receivedAt;
-    const transcript = Array.isArray(payload.interaction_transcript) ? payload.interaction_transcript.map((turn, idx) => ({
-      id: `t_${idx + 1}`,
-      speaker: turn?.role === "agent" || turn?.role === "assistant" ? "agent" : "lead",
-      text: turn?.en_text || turn?.indic_text || "",
-      ...turn?.indic_text ? { indicText: turn.indic_text } : {},
-      timestampSeconds: (idx + 1) * 4
-    })) : [];
-    const extractedVariables = {
-      ...mergedVars,
-      _direction: direction,
-      _sarvam_interaction_id: interactionId,
-      _attempt_id: attemptId,
-      _recording_url: payload.recording_url ?? null,
-      _completion_status: completionStatus,
-      _connectivity_status: connectivityStatus,
-      _next_action_status: payload.next_action_status ?? null,
-      _failure_reason: payload.failure_reason ?? null,
-      _retry_attempt: payload.retry_attempt ?? null,
-      _cohort_id: payload.cohort_id ?? null,
-      _deployment_id: payload.deployment_id ?? null,
-      _agent_phone_number: payload.agent_phone_number ?? null,
-      _user_phone_number: payload.user_phone_number ?? null,
-      _output_agent_variables: payload.output_agent_variables ?? null,
-      _metadata: payload.metadata ?? null
-    };
-    const normalizeDigits = (phone) => (phone || "").replace(/\D/g, "").slice(-10);
-    const callerDigits = normalizeDigits(payload.user_phone_number);
-    const existingCall = await prisma_default.call.findFirst({
-      where: {
-        OR: [
-          { externalCallId: dedupKey },
-          ...attemptId && attemptId !== dedupKey ? [{ externalCallId: attemptId }] : []
-        ]
-      }
-    });
-    const [defaultAgent, phoneNumbers] = await Promise.all([
-      prisma_default.agent.findFirst(),
-      prisma_default.phoneNumber.findMany()
-    ]);
-    const findLeadById = async (id) => id ? await prisma_default.lead.findUnique({ where: { id: String(id) } }) || void 0 : void 0;
-    let matchedLead = await findLeadById(existingCall?.leadId) || await findLeadById(payload.metadata?.lead_id) || await findLeadById(payload.user_identifier) || (callerDigits ? (await prisma_default.lead.findMany({ where: { phone: { endsWith: callerDigits } } })).find((l) => normalizeDigits(l.phone) === callerDigits) : void 0) || (!callerDigits && mergedVars.user_name ? await prisma_default.lead.findFirst({
-      where: { name: { equals: String(mergedVars.user_name).trim(), mode: "insensitive" } }
-    }) || void 0 : void 0);
-    if (!matchedLead) {
-      const leadName = String(mergedVars.user_name || "").trim() || String(payload.user_identifier || "").trim() || String(payload.user_phone_number || "").trim() || (direction === "inbound" ? "Inbound Caller" : "Outbound Contact");
-      const leadPhone = String(payload.user_phone_number || "Unknown");
-      matchedLead = await prisma_default.lead.create({
-        data: {
-          id: `lead_${Date.now()}_${Math.floor(Math.random() * 1e3)}`,
-          name: leadName,
-          phone: leadPhone,
-          metadata: {
-            source: `sarvam_${direction}_webhook`,
-            ...mergedVars.applied_role ? { role: mergedVars.applied_role } : {}
-          }
-        }
-      });
-    }
-    const matchedPhone = phoneNumbers.find((p) => normalizeDigits(p.phoneNumber) === normalizeDigits(payload.agent_phone_number)) || phoneNumbers[0];
-    let resolvedCampaignId = null;
-    if (payload.campaign_id) {
-      const cmp = await prisma_default.campaign.findUnique({ where: { id: String(payload.campaign_id) } });
-      if (cmp) resolvedCampaignId = cmp.id;
-    }
-    const callId = existingCall?.id || `call_${Date.now()}_${Math.floor(Math.random() * 1e3)}`;
-    const agentId = existingCall?.agentId || defaultAgent?.id || "ag_sarvam_prod_01";
-    const agentVersionId = existingCall?.agentVersionId || defaultAgent?.currentVersionId || "agv_sarvam_prod_v1";
-    const phoneNumberId = existingCall?.phoneNumberId || matchedPhone?.id || "phone_sarvam_prod_01";
-    const intelligence = callAnalyticsService.analyzeCall({
-      id: callId,
-      externalCallId: dedupKey,
-      campaignId: existingCall?.campaignId ?? resolvedCampaignId ?? void 0,
-      agentId,
-      agentVersionId,
-      leadId: existingCall?.leadId || matchedLead.id,
-      leadName: matchedLead.name,
-      leadPhone: matchedLead.phone,
-      phoneNumberId,
-      status,
-      outcome,
-      durationSeconds,
-      startedAt: startedAt.toISOString(),
-      endedAt: endedAt.toISOString(),
-      transcript,
-      extractedVariables
-    });
-    extractedVariables.intelligence = intelligence;
-    const savedCall = existingCall ? await prisma_default.call.update({
-      where: { id: existingCall.id },
-      data: {
-        externalCallId: dedupKey,
-        status,
-        outcome,
-        durationSeconds,
-        startedAt,
-        endedAt,
-        transcript,
-        extractedVariables: {
-          ...existingCall.extractedVariables || {},
-          ...extractedVariables
-        }
-      }
-    }) : await prisma_default.call.create({
-      data: {
-        id: callId,
-        externalCallId: dedupKey,
-        campaignId: resolvedCampaignId,
-        agentId,
-        agentVersionId,
-        leadId: matchedLead.id,
-        phoneNumberId,
-        status,
-        outcome,
-        durationSeconds,
-        startedAt,
-        endedAt,
-        transcript,
-        extractedVariables
-      }
-    });
-    const existingEvt = await prisma_default.webhookEvent.findUnique({ where: { externalId: dedupKey } });
-    if (existingEvt) {
-      await prisma_default.webhookEvent.update({
-        where: { id: existingEvt.id },
-        data: {
-          payload,
-          status: "processed",
-          processedAt: receivedAt,
-          error: null
-        }
-      });
-    } else {
-      await prisma_default.webhookEvent.create({
-        data: {
-          id: `wh_evt_${Date.now()}_${Math.floor(Math.random() * 1e3)}`,
-          provider: "sarvam",
-          eventType: `sarvam_${direction}_call_end`,
-          externalId: dedupKey,
-          payload,
-          status: "processed",
-          receivedAt,
-          processedAt: receivedAt
-        }
-      });
-    }
-    console.log(
-      `[Sarvam Call-End Webhook] Upserted ${direction} call ${savedCall.id} (dedupKey=${dedupKey}, status=${status}, outcome=${outcome}, duration=${durationSeconds}s)`
-    );
-    if (!existingEvt) {
-      const campaignId = savedCall.campaignId;
-      const queueInfo = campaignId ? await this.updateQueueAfterCall(prisma_default, {
-        campaignId,
-        leadId: savedCall.leadId,
-        isCompleted: status === "completed" && outcome !== "unreachable",
-        outcome: connectivityStatus === "busy" ? "busy" : outcome,
-        extracted: mergedVars,
-        receivedAt
-      }) : null;
-      if (mergedVars.do_not_call === true || mergedVars.opt_out === true) {
-        await prisma_default.lead.update({
-          where: { id: savedCall.leadId },
-          data: { doNotCall: true, dncReason: "Candidate opted out during AI screening call", dncUpdatedAt: receivedAt }
-        });
-        await prisma_default.campaignLead.updateMany({
-          where: { leadId: savedCall.leadId },
-          data: { status: "dnc_blocked", nextAttemptAt: null }
-        });
-      }
-      await this.dispatchPostCallWebhooks({
-        callId: savedCall.id,
-        leadId: savedCall.leadId,
-        campaignId,
-        status,
-        outcome,
-        extractedVariables: mergedVars,
-        ...queueInfo || {}
-      });
-    }
-    return {
-      callId: savedCall.id,
-      direction,
-      dedupKey,
-      status,
-      outcome
-    };
-  }
-};
-var webhookRepository = new WebhookRepository();
-
-// backend/src/services/webhookService.ts
-var ServerWebhookService = class {
-  async getWebhookEvents() {
-    return webhookRepository.getWebhookEvents();
-  }
-  async processSarvamWebhook(payload) {
-    return webhookRepository.processSarvamWebhook(payload);
-  }
-  async processSarvamCallEnd(payload) {
-    const result = await webhookRepository.processSarvamCallEnd(payload);
-    if (Number(payload.duration) > 0 && r2StorageService.isConfigured()) {
-      await serverCallService.getCallAudio(result.callId).catch(
-        (err) => console.warn("[Sarvam Call-End Webhook] Could not archive the audio yet:", err?.message)
-      );
-    }
-    return result;
-  }
-  async reprocessEvent(eventId) {
-    return webhookRepository.reprocessEvent(eventId);
-  }
-};
-var serverWebhookService = new ServerWebhookService();
-
-// backend/src/routes/webhookRoutes.ts
 var webhookRoutes = Router9();
 webhookRoutes.get("/", async (req, res) => {
   try {
