@@ -26,6 +26,13 @@ async function main() {
   const campaign = { attempt_id: 'a1', connectivity_status: 'connected' };
   assert.strictEqual(fromInstantResult(campaign), campaign);
 
+  // Nothing answered: try again. Anything answered, refused or finished: don't.
+  const { endedEarly } = await import('../../backend/src/repositories/webhookRepository');
+  assert.ok(endedEarly({ screening_status: '' }));
+  assert.ok(endedEarly({ screening_status: 'incomplete', confirmed_experience: 'not_mentioned', location_willingness: 'not_discussed' }));
+  assert.ok(!endedEarly({ screening_status: 'incomplete', confirmed_experience: '3 years' }));
+  assert.ok(!endedEarly({ screening_status: 'completed' }) && !endedEarly({ screening_status: 'not_interested' }) && !endedEarly({ interest_level: 'interested' }));
+
   console.log('Sarvam result checks passed');
   process.exit(0);
 }

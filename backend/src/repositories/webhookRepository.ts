@@ -30,6 +30,16 @@ function outboundHeaders(provider: string): Record<string, string> {
   return headers;
 }
 
+const ANSWERS = ['confirmed_experience', 'confirmed_notice_period', 'confirmed_work_mode', 'location_willingness'];
+const BLANK = ['', 'not_mentioned', 'not_discussed', 'not specified', 'none', 'null'];
+
+/** Someone picked up but the call ended before any question was answered (hung up, driving, ...). */
+export function endedEarly(vars: Record<string, any>): boolean {
+  // Only for screening agents: other agents don't report screening_status at all
+  if (!['', 'incomplete'].includes(vars.screening_status)) return false;
+  return ANSWERS.every(k => BLANK.includes(String(vars[k] ?? '').trim().toLowerCase()));
+}
+
 export class WebhookRepository {
   /**
    * Moves a lead's campaign queue entry on after a call ends: completed, callback,
@@ -56,6 +66,10 @@ export class WebhookRepository {
     if (requestedCallback && !isNaN(new Date(requestedCallback).getTime())) {
       nextStatus = 'callback';
       nextAttemptAt = callSchedulerService.snapToCallingWindow(new Date(requestedCallback));
+    } else if (p.outcome === 'callback_requested' && attemptCount < maxAttempts) {
+      // "Call me later" without a time: use the normal retry spacing
+      nextStatus = 'callback';
+      nextAttemptAt = callSchedulerService.calculateNextAttempt(attemptCount, p.outcome);
     } else if (!p.isCompleted) {
       if (attemptCount >= maxAttempts) {
         nextStatus = 'exhausted';
@@ -723,7 +737,9 @@ export class WebhookRepository {
         ? await this.updateQueueAfterCall(prisma, {
             campaignId,
             leadId: savedCall.leadId,
-            isCompleted: status === 'completed' && outcome !== 'unreachable',
+            isCompleted:
+              status === 'completed' && !['unreachable', 'callback_requested'].includes(outcome) &&
+              !(outcome === 'successful_contact' && endedEarly(mergedVars)),
             outcome: connectivityStatus === 'busy' ? 'busy' : outcome,
             extracted: mergedVars,
             receivedAt,

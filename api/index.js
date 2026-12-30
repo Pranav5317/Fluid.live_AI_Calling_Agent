@@ -2706,6 +2706,12 @@ function outboundHeaders(provider) {
   }
   return headers;
 }
+var ANSWERS = ["confirmed_experience", "confirmed_notice_period", "confirmed_work_mode", "location_willingness"];
+var BLANK = ["", "not_mentioned", "not_discussed", "not specified", "none", "null"];
+function endedEarly(vars) {
+  if (!["", "incomplete"].includes(vars.screening_status)) return false;
+  return ANSWERS.every((k) => BLANK.includes(String(vars[k] ?? "").trim().toLowerCase()));
+}
 var WebhookRepository = class {
   /**
    * Moves a lead's campaign queue entry on after a call ends: completed, callback,
@@ -2724,6 +2730,9 @@ var WebhookRepository = class {
     if (requestedCallback && !isNaN(new Date(requestedCallback).getTime())) {
       nextStatus = "callback";
       nextAttemptAt = callSchedulerService.snapToCallingWindow(new Date(requestedCallback));
+    } else if (p.outcome === "callback_requested" && attemptCount < maxAttempts) {
+      nextStatus = "callback";
+      nextAttemptAt = callSchedulerService.calculateNextAttempt(attemptCount, p.outcome);
     } else if (!p.isCompleted) {
       if (attemptCount >= maxAttempts) {
         nextStatus = "exhausted";
@@ -3257,7 +3266,7 @@ var WebhookRepository = class {
       const queueInfo = campaignId ? await this.updateQueueAfterCall(prisma_default, {
         campaignId,
         leadId: savedCall.leadId,
-        isCompleted: status === "completed" && outcome !== "unreachable",
+        isCompleted: status === "completed" && !["unreachable", "callback_requested"].includes(outcome) && !(outcome === "successful_contact" && endedEarly(mergedVars)),
         outcome: connectivityStatus === "busy" ? "busy" : outcome,
         extracted: mergedVars,
         receivedAt
