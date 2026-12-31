@@ -1743,6 +1743,17 @@ function updateEnvVariables(updates) {
   }
 }
 
+// backend/src/lib/callHours.ts
+var CALL_HOURS = { windowStartHour: 10, windowEndHour: 17, blockSundays: true, blockSaturdays: true };
+var CLOSED_MESSAGE = "Calls only go out Monday to Friday, 10 AM to 5 PM India time.";
+function isCallTime(date = /* @__PURE__ */ new Date()) {
+  const ist = new Date(date.getTime() + 5.5 * 36e5);
+  const day = ist.getUTCDay();
+  const hour = ist.getUTCHours() + ist.getUTCMinutes() / 60;
+  if (CALL_HOURS.blockSundays && day === 0 || CALL_HOURS.blockSaturdays && day === 6) return false;
+  return hour >= CALL_HOURS.windowStartHour && hour < CALL_HOURS.windowEndHour;
+}
+
 // backend/src/services/sarvamProvider.ts
 var BackendSarvamProvider = class {
   providerName = "Sarvam AI Voice Infrastructure (Server Bridge)";
@@ -1935,6 +1946,7 @@ var BackendSarvamProvider = class {
     return this.mappings.get(fluidVersionId);
   }
   async initiateOutboundCall(params) {
+    if (!isCallTime()) throw new Error(CLOSED_MESSAGE);
     const apiKey = this.getApiKey();
     let providerCallId = `srv_interaction_${Date.now()}_${Math.floor(Math.random() * 1e3)}`;
     if (apiKey) {
@@ -3004,7 +3016,7 @@ var WebhookRepository = class {
           name: lead.name,
           phone: lead.phone,
           callbackEndpoint: "/api/integrations/callback-slot",
-          availablePresets: ["morning_10_12", "midday_12_2", "afternoon_2_4", "late_afternoon_4_6", "evening_6_8"]
+          availablePresets: ["morning_10_12", "midday_12_2", "afternoon_2_4", "late_afternoon_4_5"]
         }
       );
     }
@@ -4023,7 +4035,8 @@ var CADENCE_PRESETS = {
   }
 };
 var CallSchedulerService = class {
-  policy = { ...CADENCE_PRESETS.standard };
+  // The hours always come from CALL_HOURS, whatever a preset or a saved policy says.
+  policy = { ...CADENCE_PRESETS.standard, ...CALL_HOURS };
   isTickRunning = false;
   policyLoaded = false;
   getPolicy() {
@@ -4040,7 +4053,8 @@ var CallSchedulerService = class {
       if (row?.value && typeof row.value === "object") {
         this.policy = {
           ...this.policy,
-          ...row.value
+          ...row.value,
+          ...CALL_HOURS
         };
       }
       this.policyLoaded = true;
@@ -4053,6 +4067,7 @@ var CallSchedulerService = class {
     this.policy = {
       ...this.policy,
       ...updates,
+      ...CALL_HOURS,
       presetName: updates.presetName || "custom"
     };
     return { ...this.policy };
@@ -4100,7 +4115,7 @@ var CallSchedulerService = class {
   }
   /**
    * Evaluates if current time falls within legal/safe consumer calling windows (TRAI / IST).
-   * Safe Calling Window: 10:00 AM - 7:30 PM IST (Monday - Saturday). Sunday cold outreach is blocked.
+   * Safe Calling Window: set in lib/callHours.ts.
    */
   getCallingWindowInfo(date = /* @__PURE__ */ new Date()) {
     const istOffsetMs = 5.5 * 60 * 60 * 1e3;
@@ -4160,7 +4175,7 @@ var CallSchedulerService = class {
     return this.snapToCallingWindow(targetTime, policy);
   }
   /**
-   * Ensures any calculated target timestamp lands inside valid calling hours (10:00 AM - 7:30 PM IST).
+   * Ensures any calculated target timestamp lands inside valid calling hours.
    * If target is at 9:30 PM, it snaps to 10:30 AM + random jitter the next business morning.
    */
   snapToCallingWindow(target, policyOverride) {
@@ -4223,13 +4238,13 @@ var CallSchedulerService = class {
       if (!isDryRun && !options?.leadId) {
         await serverWebhookService.collectResults().catch((err) => console.warn("[Results] Collecting failed:", err?.message));
       }
-      if (!windowInfo.isOpen && !options?.forceIgnoreWindow) {
+      if (!windowInfo.isOpen && !(isDryRun && options?.forceIgnoreWindow)) {
         console.log(`[Dynamic Scheduler] Calling window closed (${windowInfo.currentISTTime}, ${windowInfo.dayOfWeek}). Dispatches paused until ${windowInfo.nextWindowStart}.`);
         return {
           success: true,
           skipped: true,
           reason: "outside_calling_window",
-          message: `Consumer calling window is closed (${windowInfo.currentISTTime}). Dispatches pause outside 10:00 AM - 8:30 PM IST.`,
+          message: `Consumer calling window is closed (${windowInfo.currentISTTime}). ${windowInfo.windowRules}`,
           windowInfo,
           dispatchedCount: 0,
           isDryRun
@@ -4369,7 +4384,8 @@ var CallSchedulerService = class {
               nextEnd = new Date(nextEnd.getTime() + 24 * 36e5);
             }
             const rolledIstDate = new Date(nextStart.getTime() + 5.5 * 36e5).toISOString().slice(0, 10);
-            if (!isDryRun) {
+            const slotUsable = isCallTime(nextStart);
+            if (slotUsable && !isDryRun) {
               await Promise.all([
                 prisma_default.campaignLead.update({
                   where: { id: cl.id },
@@ -4389,15 +4405,17 @@ var CallSchedulerService = class {
                 })
               ]);
             }
-            skippedLeads.push({
-              campaignLeadId: cl.id,
-              leadName: cl.lead.name,
-              phone: cl.lead.phone,
-              reason: "interval_expired",
-              detail: `Window (${meta.scheduledSlotLabel || meta.scheduledWindowEnd}) elapsed; rolled forward to ${rolledIstDate}.`,
-              nextAttemptAt: nextStart.toISOString()
-            });
-            continue;
+            if (slotUsable) {
+              skippedLeads.push({
+                campaignLeadId: cl.id,
+                leadName: cl.lead.name,
+                phone: cl.lead.phone,
+                reason: "interval_expired",
+                detail: `Window (${meta.scheduledSlotLabel || meta.scheduledWindowEnd}) elapsed; rolled forward to ${rolledIstDate}.`,
+                nextAttemptAt: nextStart.toISOString()
+              });
+              continue;
+            }
           }
         }
         const callsIn24h = await prisma_default.call.count({
@@ -4430,6 +4448,7 @@ var CallSchedulerService = class {
       const sarvamAppId = process.env.SARVAM_APP_ID || "Conversatio-b063cf10-e735";
       const dispatches = [];
       for (const cl of eligibleLeads) {
+        if (!isDryRun && !isCallTime()) break;
         const campaign = cl.campaign;
         const config = campaign.agentVersion?.config || {};
         const fromPhone = campaign.phoneNumber?.phoneNumber || process.env.SARVAM_AGENT_PHONE_NUMBER || "+917965480599";
@@ -4709,6 +4728,7 @@ var ServerCampaignService = class {
     });
     const config = agentVersion?.config || {};
     for (const cl of campaignLeads) {
+      if (!isCallTime()) break;
       if (cl.lead.doNotCall) {
         await prisma_default.campaignLead.update({
           where: { campaignId_leadId: { campaignId: campaign.id, leadId: cl.lead.id } },
@@ -4784,6 +4804,7 @@ var ServerCampaignService = class {
   async dialBatch(campaignId, options) {
     const campaign = await campaignRepository.getCampaignById(campaignId);
     if (!campaign) throw new Error(`Campaign not found: ${campaignId}`);
+    if (!isCallTime()) throw new Error(CLOSED_MESSAGE);
     await this.assertBudgetAvailable();
     const phoneNumberObj = await prisma_default.phoneNumber.findUnique({
       where: { id: campaign.phoneNumberId }
@@ -4818,6 +4839,7 @@ var ServerCampaignService = class {
     await campaignRepository.updateCampaignStatus(campaignId, "running");
     const results = [];
     for (const cl of campaignLeads) {
+      if (!isCallTime()) break;
       if (cl.lead.doNotCall) {
         await prisma_default.campaignLead.update({
           where: { campaignId_leadId: { campaignId: campaign.id, leadId: cl.lead.id } },
@@ -6425,7 +6447,7 @@ businessRoutes.get("/security", (req, res) => {
       storageEncryption: "Cloudflare R2 (AES-256 Server-Side Encryption)",
       webhookSignatureAlgorithm: "HMAC-SHA256 (X-Fluid-Signature)",
       traiDndScrubbing: "Automated Real-Time Pre-Dial Verification",
-      callingWindowLock: "09:00 - 20:00 IST Statutory Boundary",
+      callingWindowLock: "Mon-Fri, 10:00 - 17:00 IST",
       dncSuppressionList: "Real-Time Internal Hard Lock",
       sessionTimeoutHours: 12,
       rbacRole: "Enterprise Administrator",
@@ -6533,11 +6555,10 @@ import { Router as Router12 } from "express";
 import { waitUntil as waitUntil2 } from "@vercel/functions";
 var integrationRoutes = Router12();
 var SLOT_PRESET_MAP = {
-  evening_6_8: { startTime: "18:00", endTime: "20:00", label: "Between 6:00 PM \u2013 8:00 PM" },
   morning_10_12: { startTime: "10:00", endTime: "12:00", label: "Between 10:00 AM \u2013 12:00 PM" },
   midday_12_2: { startTime: "12:00", endTime: "14:00", label: "Between 12:00 PM \u2013 2:00 PM" },
   afternoon_2_4: { startTime: "14:00", endTime: "16:00", label: "Between 2:00 PM \u2013 4:00 PM" },
-  late_afternoon_4_6: { startTime: "16:00", endTime: "18:00", label: "Between 4:00 PM \u2013 6:00 PM" }
+  late_afternoon_4_5: { startTime: "16:00", endTime: "17:00", label: "Between 4:00 PM \u2013 5:00 PM" }
 };
 function getTodayIstDate() {
   const ist = new Date(Date.now() + 5.5 * 36e5);
@@ -6797,7 +6818,7 @@ integrationRoutes.post("/callback-slot", verifyIntegrationApiKey, async (req, re
       }
       intervalMeta = buildIntervalMetadata(dateKey, String(startTime), String(endTime));
     } else {
-      const defaultPreset = SLOT_PRESET_MAP.evening_6_8;
+      const defaultPreset = SLOT_PRESET_MAP.morning_10_12;
       intervalMeta = buildIntervalMetadata(dateKey, defaultPreset.startTime, defaultPreset.endTime, defaultPreset.label);
     }
     const updated = await leadRepository.updateLead(lead.id, {

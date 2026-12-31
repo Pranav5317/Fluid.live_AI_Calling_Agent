@@ -378,7 +378,7 @@ export class WebhookRepository {
           name: lead.name,
           phone: lead.phone,
           callbackEndpoint: '/api/integrations/callback-slot',
-          availablePresets: ['morning_10_12', 'midday_12_2', 'afternoon_2_4', 'late_afternoon_4_6', 'evening_6_8'],
+          availablePresets: ['morning_10_12', 'midday_12_2', 'afternoon_2_4', 'late_afternoon_4_5'],
         }
       );
     }

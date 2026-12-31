@@ -113,16 +113,6 @@ export const DURATION_PRESETS = [
 
 export const CALLING_SLOT_PRESETS = [
   {
-    id: 'evening_6_8',
-    label: 'Between 6:00 PM – 8:00 PM',
-    shortLabel: '6:00 PM – 8:00 PM',
-    startTime: '18:00',
-    endTime: '20:00',
-    badge: 'Recommended',
-    tag: 'Evening Prime',
-    iconName: 'Moon',
-  },
-  {
     id: 'morning_10_12',
     label: 'Between 10:00 AM – 12:00 PM',
     shortLabel: '10:00 AM – 12:00 PM',
@@ -153,11 +143,11 @@ export const CALLING_SLOT_PRESETS = [
     iconName: 'Coffee',
   },
   {
-    id: 'late_afternoon_4_6',
-    label: 'Between 4:00 PM – 6:00 PM',
-    shortLabel: '4:00 PM – 6:00 PM',
+    id: 'late_afternoon_4_5',
+    label: 'Between 4:00 PM – 5:00 PM',
+    shortLabel: '4:00 PM – 5:00 PM',
     startTime: '16:00',
-    endTime: '18:00',
+    endTime: '17:00',
     badge: 'Late Afternoon',
     tag: 'Late Afternoon',
     iconName: 'Sunset',
@@ -212,9 +202,9 @@ export const LeadEditModal: React.FC<LeadEditModalProps> = ({
   const [isScheduled, setIsScheduled] = useState(false);
   const [slotDate, setSlotDate] = useState(() => getIstDateKey(0));
   const [scheduleMode, setScheduleMode] = useState<ScheduleMode>('slider');
-  const [selectedSlotPreset, setSelectedSlotPreset] = useState<string>('evening_6_8');
-  const [customStartTime, setCustomStartTime] = useState('18:00');
-  const [customEndTime, setCustomEndTime] = useState('20:00');
+  const [selectedSlotPreset, setSelectedSlotPreset] = useState<string>('morning_10_12');
+  const [customStartTime, setCustomStartTime] = useState('10:00');
+  const [customEndTime, setCustomEndTime] = useState('12:00');
 
   const [doNotCall, setDoNotCall] = useState(false);
   const [dncReason, setDncReason] = useState('');
@@ -277,22 +267,22 @@ export const LeadEditModal: React.FC<LeadEditModalProps> = ({
             }
           } else {
             setSlotDate(getIstDateKey(0));
-            setSelectedSlotPreset('evening_6_8');
-            setCustomStartTime('18:00');
-            setCustomEndTime('20:00');
+            setSelectedSlotPreset('morning_10_12');
+            setCustomStartTime('10:00');
+            setCustomEndTime('12:00');
           }
         } catch {
           setSlotDate(getIstDateKey(0));
-          setSelectedSlotPreset('evening_6_8');
-          setCustomStartTime('18:00');
-          setCustomEndTime('20:00');
+          setSelectedSlotPreset('morning_10_12');
+          setCustomStartTime('10:00');
+          setCustomEndTime('12:00');
         }
       } else {
         setIsScheduled(false);
         setSlotDate(getIstDateKey(0));
-        setSelectedSlotPreset('evening_6_8');
-        setCustomStartTime('18:00');
-        setCustomEndTime('20:00');
+        setSelectedSlotPreset('morning_10_12');
+        setCustomStartTime('10:00');
+        setCustomEndTime('12:00');
       }
       setError(null);
     }
@@ -302,12 +292,12 @@ export const LeadEditModal: React.FC<LeadEditModalProps> = ({
   const activeStartTime =
     selectedSlotPreset === 'custom'
       ? customStartTime
-      : CALLING_SLOT_PRESETS.find(p => p.id === selectedSlotPreset)?.startTime || customStartTime || '18:00';
+      : CALLING_SLOT_PRESETS.find(p => p.id === selectedSlotPreset)?.startTime || customStartTime || '10:00';
 
   const activeEndTime =
     selectedSlotPreset === 'custom'
       ? customEndTime
-      : CALLING_SLOT_PRESETS.find(p => p.id === selectedSlotPreset)?.endTime || customEndTime || '20:00';
+      : CALLING_SLOT_PRESETS.find(p => p.id === selectedSlotPreset)?.endTime || customEndTime || '12:00';
 
   const matchedPreset = CALLING_SLOT_PRESETS.find(
     p => p.id !== 'custom' && p.startTime === activeStartTime.slice(0, 5) && p.endTime === activeEndTime.slice(0, 5)

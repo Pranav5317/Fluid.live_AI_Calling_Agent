@@ -440,16 +440,6 @@ export const CampaignRetryQueueCard: React.FC<CampaignRetryQueueCardProps> = ({
                 />
                 <span>Smart Anti-Spam Jitter (0 - {policy.maxJitterMinutes}m offset)</span>
               </label>
-
-              <label className="flex items-center gap-2 cursor-pointer select-none">
-                <input
-                  type="checkbox"
-                  checked={policy.blockSundays}
-                  onChange={e => setPolicy({ ...policy, blockSundays: e.target.checked, presetName: 'custom' })}
-                  className="rounded border-white/20 bg-white/10 text-[#1D4ED8] focus:ring-0"
-                />
-                <span>Block Sunday Outreach (TRAI Compliant)</span>
-              </label>
             </div>
 
             <div className="flex items-center gap-2.5 w-full sm:w-auto justify-end">
@@ -715,7 +705,7 @@ export const CampaignRetryQueueCard: React.FC<CampaignRetryQueueCardProps> = ({
               <div className="p-3 bg-amber-500/10 rounded-2xl border border-amber-500/25 text-[11px] text-amber-900 flex items-start gap-2">
                 <ShieldCheck className="h-4 w-4 text-amber-700 shrink-0 mt-0.5" />
                 <p>
-                  <strong className="text-slate-900">Safe Window Snapping:</strong> Fluid Voice Engine automatically snaps selected timestamps into TRAI compliant calling hours (10:00 AM - 7:30 PM IST, Monday - Saturday).
+                  <strong className="text-slate-900">Safe Window Snapping:</strong> Fluid Voice Engine automatically snaps selected timestamps into calling hours (10:00 AM - 5:00 PM IST, Monday - Friday).
                 </p>
               </div>
             </div>

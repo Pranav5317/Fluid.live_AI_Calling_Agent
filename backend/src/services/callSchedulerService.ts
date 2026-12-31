@@ -2,6 +2,7 @@ import prisma from '../lib/prisma';
 import { backendSarvamProvider } from './sarvamProvider';
 import { callRepository } from '../repositories/callRepository';
 import { serverWebhookService } from './webhookService';
+import { CALL_HOURS, isCallTime } from '../lib/callHours';
 
 /**
  * Extracts Sarvam Input Variables from a Lead's metadata so scheduled/campaign
@@ -125,7 +126,8 @@ export const CADENCE_PRESETS: Record<string, RetryPolicyConfig> = {
 };
 
 export class CallSchedulerService {
-  private policy: RetryPolicyConfig = { ...CADENCE_PRESETS.standard };
+  // The hours always come from CALL_HOURS, whatever a preset or a saved policy says.
+  private policy: RetryPolicyConfig = { ...CADENCE_PRESETS.standard, ...CALL_HOURS };
 
   private isTickRunning = false;
   private policyLoaded = false;
@@ -146,6 +148,7 @@ export class CallSchedulerService {
         this.policy = {
           ...this.policy,
           ...(row.value as Partial<RetryPolicyConfig>),
+          ...CALL_HOURS,
         };
       }
       this.policyLoaded = true;
@@ -159,6 +162,7 @@ export class CallSchedulerService {
     this.policy = {
       ...this.policy,
       ...updates,
+      ...CALL_HOURS,
       presetName: updates.presetName || 'custom',
     };
     return { ...this.policy };
@@ -211,7 +215,7 @@ export class CallSchedulerService {
 
   /**
    * Evaluates if current time falls within legal/safe consumer calling windows (TRAI / IST).
-   * Safe Calling Window: 10:00 AM - 7:30 PM IST (Monday - Saturday). Sunday cold outreach is blocked.
+   * Safe Calling Window: set in lib/callHours.ts.
    */
   getCallingWindowInfo(date = new Date()): CallingWindowInfo {
     // Convert to IST (UTC + 5 hours 30 mins)
@@ -226,7 +230,6 @@ export class CallSchedulerService {
     const currentISTMinute = istDate.getUTCMinutes();
     const currentTimeFraction = currentISTHour + currentISTMinute / 60;
 
-    // Window: 10:00 AM (10.0) to 7:30 PM (19.5)
     const windowStartHour = this.policy.windowStartHour;
     const windowEndHour = this.policy.windowEndHour;
 
@@ -291,12 +294,12 @@ export class CallSchedulerService {
       targetTime = new Date(now.getTime() + policy.tier3DelayHours * 3600000 + jitterMs);
     }
 
-    // Snap to calling window if target falls outside 10:00 AM - 7:30 PM IST
+    // Snap to calling window if target falls outside it
     return this.snapToCallingWindow(targetTime, policy);
   }
 
   /**
-   * Ensures any calculated target timestamp lands inside valid calling hours (10:00 AM - 7:30 PM IST).
+   * Ensures any calculated target timestamp lands inside valid calling hours.
    * If target is at 9:30 PM, it snaps to 10:30 AM + random jitter the next business morning.
    */
   snapToCallingWindow(target: Date, policyOverride?: Partial<RetryPolicyConfig>): Date {
@@ -375,13 +378,14 @@ export class CallSchedulerService {
       }
 
       // 1. Guard: Check Safe Legal Calling Window
-      if (!windowInfo.isOpen && !options?.forceIgnoreWindow) {
+      // Only a dry run, which phones nobody, may ignore the hours.
+      if (!windowInfo.isOpen && !(isDryRun && options?.forceIgnoreWindow)) {
         console.log(`[Dynamic Scheduler] Calling window closed (${windowInfo.currentISTTime}, ${windowInfo.dayOfWeek}). Dispatches paused until ${windowInfo.nextWindowStart}.`);
         return {
           success: true,
           skipped: true,
           reason: 'outside_calling_window',
-          message: `Consumer calling window is closed (${windowInfo.currentISTTime}). Dispatches pause outside 10:00 AM - 8:30 PM IST.`,
+          message: `Consumer calling window is closed (${windowInfo.currentISTTime}). ${windowInfo.windowRules}`,
           windowInfo,
           dispatchedCount: 0,
           isDryRun,
@@ -541,8 +545,10 @@ export class CallSchedulerService {
               nextEnd = new Date(nextEnd.getTime() + 24 * 3600000);
             }
             const rolledIstDate = new Date(nextStart.getTime() + 5.5 * 3600000).toISOString().slice(0, 10);
+            // A slot outside calling hours would be rolled forward forever, so call at the first open time instead.
+            const slotUsable = isCallTime(nextStart);
 
-            if (!isDryRun) {
+            if (slotUsable && !isDryRun) {
               await Promise.all([
                 prisma.campaignLead.update({
                   where: { id: cl.id },
@@ -563,15 +569,17 @@ export class CallSchedulerService {
               ]);
             }
 
-            skippedLeads.push({
-              campaignLeadId: cl.id,
-              leadName: cl.lead.name,
-              phone: cl.lead.phone,
-              reason: 'interval_expired',
-              detail: `Window (${meta.scheduledSlotLabel || meta.scheduledWindowEnd}) elapsed; rolled forward to ${rolledIstDate}.`,
-              nextAttemptAt: nextStart.toISOString(),
-            });
-            continue;
+            if (slotUsable) {
+              skippedLeads.push({
+                campaignLeadId: cl.id,
+                leadName: cl.lead.name,
+                phone: cl.lead.phone,
+                reason: 'interval_expired',
+                detail: `Window (${meta.scheduledSlotLabel || meta.scheduledWindowEnd}) elapsed; rolled forward to ${rolledIstDate}.`,
+                nextAttemptAt: nextStart.toISOString(),
+              });
+              continue;
+            }
           }
         }
 
@@ -610,6 +618,7 @@ export class CallSchedulerService {
       const dispatches: any[] = [];
 
       for (const cl of eligibleLeads) {
+        if (!isDryRun && !isCallTime()) break; // closing time reached: the rest stay queued
         const campaign = cl.campaign;
         const config = (campaign.agentVersion?.config as any) || {};
         const fromPhone = campaign.phoneNumber?.phoneNumber || process.env.SARVAM_AGENT_PHONE_NUMBER || '+917965480599';

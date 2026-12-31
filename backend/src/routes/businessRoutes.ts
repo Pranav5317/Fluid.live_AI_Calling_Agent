@@ -27,7 +27,7 @@ businessRoutes.get('/security', (req, res) => {
       storageEncryption: 'Cloudflare R2 (AES-256 Server-Side Encryption)',
       webhookSignatureAlgorithm: 'HMAC-SHA256 (X-Fluid-Signature)',
       traiDndScrubbing: 'Automated Real-Time Pre-Dial Verification',
-      callingWindowLock: '09:00 - 20:00 IST Statutory Boundary',
+      callingWindowLock: 'Mon-Fri, 10:00 - 17:00 IST',
       dncSuppressionList: 'Real-Time Internal Hard Lock',
       sessionTimeoutHours: 12,
       rbacRole: 'Enterprise Administrator',

@@ -377,7 +377,7 @@ export const CampaignsPage: React.FC = () => {
                   </span>
                 </div>
                 <p className="text-xs text-slate-500 mt-0.5">
-                  Calling hours: 10:00 AM – 8:30 PM IST (Mon–Sat) • Automatic follow-ups enabled
+                  Calling hours: 10:00 AM – 5:00 PM IST (Mon–Fri) • Automatic follow-ups enabled
                 </p>
               </div>
             </div>

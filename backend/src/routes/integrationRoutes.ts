@@ -7,11 +7,10 @@ import { waitUntil } from '@vercel/functions';
 export const integrationRoutes = Router();
 
 const SLOT_PRESET_MAP: Record<string, { startTime: string; endTime: string; label: string }> = {
-  evening_6_8: { startTime: '18:00', endTime: '20:00', label: 'Between 6:00 PM – 8:00 PM' },
   morning_10_12: { startTime: '10:00', endTime: '12:00', label: 'Between 10:00 AM – 12:00 PM' },
   midday_12_2: { startTime: '12:00', endTime: '14:00', label: 'Between 12:00 PM – 2:00 PM' },
   afternoon_2_4: { startTime: '14:00', endTime: '16:00', label: 'Between 2:00 PM – 4:00 PM' },
-  late_afternoon_4_6: { startTime: '16:00', endTime: '18:00', label: 'Between 4:00 PM – 6:00 PM' },
+  late_afternoon_4_5: { startTime: '16:00', endTime: '17:00', label: 'Between 4:00 PM – 5:00 PM' },
 };
 
 function getTodayIstDate(): string {
@@ -304,7 +303,7 @@ integrationRoutes.post('/callback-slot', verifyIntegrationApiKey, async (req, re
       }
       intervalMeta = buildIntervalMetadata(dateKey, String(startTime), String(endTime));
     } else {
-      const defaultPreset = SLOT_PRESET_MAP.evening_6_8;
+      const defaultPreset = SLOT_PRESET_MAP.morning_10_12;
       intervalMeta = buildIntervalMetadata(dateKey, defaultPreset.startTime, defaultPreset.endTime, defaultPreset.label);
     }
 

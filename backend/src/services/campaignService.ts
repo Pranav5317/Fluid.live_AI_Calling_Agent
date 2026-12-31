@@ -4,6 +4,7 @@ import { campaignRepository, ServerCreateCampaignDTO } from '../repositories/cam
 import { callRepository } from '../repositories/callRepository';
 import { backendSarvamProvider } from './sarvamProvider';
 import { callSchedulerService, buildLeadAgentVariables } from './callSchedulerService';
+import { isCallTime, CLOSED_MESSAGE } from '../lib/callHours';
 
 export class ServerCampaignService {
   async assertBudgetAvailable(): Promise<void> {
@@ -61,6 +62,7 @@ export class ServerCampaignService {
 
     // 3. Dispatch live outbound calls to Sarvam Voice Agents API for each enrolled lead
     for (const cl of campaignLeads) {
+      if (!isCallTime()) break; // the rest stay queued and the scheduler calls them when hours open
       if (cl.lead.doNotCall) {
         await prisma.campaignLead.update({
           where: { campaignId_leadId: { campaignId: campaign.id, leadId: cl.lead.id } },
@@ -151,6 +153,7 @@ export class ServerCampaignService {
   async dialBatch(campaignId: string, options?: { leadIds?: string[]; maxBatch?: number }) {
     const campaign = await campaignRepository.getCampaignById(campaignId);
     if (!campaign) throw new Error(`Campaign not found: ${campaignId}`);
+    if (!isCallTime()) throw new Error(CLOSED_MESSAGE);
 
     await this.assertBudgetAvailable();
 
@@ -205,6 +208,7 @@ export class ServerCampaignService {
     }> = [];
 
     for (const cl of campaignLeads) {
+      if (!isCallTime()) break; // the rest stay queued and the scheduler calls them when hours open
       if (cl.lead.doNotCall) {
         await prisma.campaignLead.update({
           where: { campaignId_leadId: { campaignId: campaign.id, leadId: cl.lead.id } },

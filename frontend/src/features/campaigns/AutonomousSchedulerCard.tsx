@@ -31,7 +31,6 @@ export const AutonomousSchedulerCard: React.FC<AutonomousSchedulerCardProps> = (
   const [loading, setLoading] = useState(false);
   const [ticking, setTicking] = useState(false);
   const [dryRunning, setDryRunning] = useState(false);
-  const [forceBypassWindow, setForceBypassWindow] = useState(false);
   const [feedback, setFeedback] = useState<{ type: 'success' | 'warn' | 'error'; text: string } | null>(null);
   const [lastTickDetails, setLastTickDetails] = useState<any | null>(null);
 
@@ -75,7 +74,6 @@ export const AutonomousSchedulerCard: React.FC<AutonomousSchedulerCardProps> = (
     setFeedback(null);
     try {
       const res = await campaignService.triggerSchedulerTick({
-        forceIgnoreWindow: forceBypassWindow,
         dryRun,
       });
 
@@ -138,23 +136,13 @@ export const AutonomousSchedulerCard: React.FC<AutonomousSchedulerCardProps> = (
                   </span>
                 </div>
                 <p className="text-xs text-slate-500 mt-1 leading-relaxed max-w-2xl">
-                  Automatically paces outbound calls during legal calling hours (10:00 AM – 8:30 PM IST) and handles follow-up callbacks.
+                  Automatically paces outbound calls during calling hours (Mon–Fri, 10:00 AM – 5:00 PM IST) and handles follow-up callbacks.
                 </p>
               </div>
             </div>
           </div>
 
           <div className="flex flex-wrap items-center gap-2.5">
-            <label className="flex items-center gap-2 text-xs text-slate-700 bg-slate-50 border border-slate-200 px-3 py-1.5 rounded-lg cursor-pointer hover:bg-slate-100 transition-colors select-none">
-              <input
-                type="checkbox"
-                checked={forceBypassWindow}
-                onChange={e => setForceBypassWindow(e.target.checked)}
-                className="rounded border-slate-300 text-blue-600 focus:ring-0 cursor-pointer"
-              />
-              <span className="text-xs font-medium">Call outside hours</span>
-            </label>
-
             <Button
               size="sm"
               variant="outline"
@@ -202,7 +190,7 @@ export const AutonomousSchedulerCard: React.FC<AutonomousSchedulerCardProps> = (
                 : `Calling Hours Paused • ${windowInfo?.currentISTTime || 'Outside Hours'} (${windowInfo?.dayOfWeek})`}
             </span>
             <span className="text-slate-400 text-[11px]">
-              • {windowInfo?.windowRules || '10:00 AM - 8:30 PM IST'}
+              • {windowInfo?.windowRules || 'Mon–Fri, 10:00 AM – 5:00 PM IST'}
             </span>
           </div>
 

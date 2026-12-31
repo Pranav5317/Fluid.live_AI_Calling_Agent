@@ -1,6 +1,7 @@
 import crypto from 'crypto';
 import { AgentConfig, Call, SarvamAccountStatus, SarvamAccountConfig } from '../../../packages/contracts/types';
 import { updateEnvVariables } from '../lib/envUtils';
+import { isCallTime, CLOSED_MESSAGE } from '../lib/callHours';
 
 export interface SarvamAgentMapping {
   fluidAgentId: string;
@@ -275,6 +276,8 @@ export class BackendSarvamProvider implements IBackendSarvamProvider {
     outroMessage?: string;
     systemPrompt?: string;
   }): Promise<{ providerCallId: string; status: 'initiated' }> {
+    // Every call goes through here, so no button, retry or address can phone someone at night.
+    if (!isCallTime()) throw new Error(CLOSED_MESSAGE);
     const apiKey = this.getApiKey();
     let providerCallId = `srv_interaction_${Date.now()}_${Math.floor(Math.random() * 1000)}`;
 

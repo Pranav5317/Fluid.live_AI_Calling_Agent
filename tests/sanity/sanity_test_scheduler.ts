@@ -19,12 +19,12 @@ function assertActiveDispatch(
 async function main() {
   console.log('=== 1. Unit Sanity Checks ===');
 
-  // 2026-11-11 is Wednesday. 18:54 IST = 13:24 UTC (default window 10:00 - 20:30 IST)
-  const wedEveningOpen = new Date('2026-11-11T13:24:00.000Z');
+  // 2026-11-11 is Wednesday. 16:54 IST = 11:24 UTC (hours are 10:00 - 17:00 IST)
+  const wedEveningOpen = new Date('2026-11-11T11:24:00.000Z');
   const openInfo = callSchedulerService.getCallingWindowInfo(wedEveningOpen);
-  assert.equal(openInfo.isOpen, true, `Expected 18:54 IST Wednesday to be open, got closed`);
-  assert.equal(openInfo.currentISTHour, 18);
-  console.log('[PASS] getCallingWindowInfo open at 6:54 PM IST');
+  assert.equal(openInfo.isOpen, true, `Expected 16:54 IST Wednesday to be open, got closed`);
+  assert.equal(openInfo.currentISTHour, 16);
+  console.log('[PASS] getCallingWindowInfo open at 4:54 PM IST');
 
   // 21:30 IST = 16:00 UTC -> closed
   const wedNightClosed = new Date('2026-11-11T16:00:00.000Z');
